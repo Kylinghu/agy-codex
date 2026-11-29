@@ -40,7 +40,7 @@ class RpcError(WorkflowError):
 
 class Client:
     def __init__(self, cwd, launcher, directory, *, requested=None, timeout=900,
-                 cancel=None, on_pid=None):
+                 cancel=None, on_pid=None, extra_env=None):
         self.cwd = Path(cwd)
         self.directory = Path(directory)
         self.argv = [*launcher, "app-server", "--listen", "stdio://"]
@@ -50,6 +50,7 @@ class Client:
         self.deadline = time.monotonic() + (timeout or 900)
         self.cancel = cancel or threading.Event()
         self.on_pid = on_pid
+        self.extra_env = dict(extra_env or {})
         self.incoming = queue.Queue(maxsize=256)
         self.outgoing = queue.Queue()
         self.stop = threading.Event()
@@ -66,8 +67,10 @@ class Client:
             argv = [sys.executable, "-B", str(Path(runtime.__file__).resolve()),
                     "_child-gate", json.dumps(self.argv)] if gated else self.argv
             opts = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if gated else {"start_new_session": True}
+            env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+            env.update(self.extra_env)
             self.p = subprocess.Popen(
-                argv, cwd=self.cwd, env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"),
+                argv, cwd=self.cwd, env=env,
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.err, **opts,
             )
             if gated:
@@ -227,11 +230,26 @@ def final_text(turn, fallback=None):
     return any_texts[-1] if any_texts else fallback
 
 
-def _turn_sandbox_policy(sandbox):
+def _turn_sandbox_policy(sandbox, cwd=None, extra_writable_roots=None):
     if sandbox == "read-only":
         return {"type": "readOnly", "networkAccess": False}
     if sandbox == "danger-full-access":
         return {"type": "dangerFullAccess"}
+    if sandbox == "workspace-write" and extra_writable_roots:
+        roots = []
+        if cwd is not None:
+            roots.append(str(Path(cwd).resolve()))
+        for root in extra_writable_roots:
+            resolved = str(Path(root).resolve())
+            if resolved not in roots:
+                roots.append(resolved)
+        return {
+            "type": "workspaceWrite",
+            "writableRoots": roots,
+            "excludeTmpdirEnvVar": False,
+            "excludeSlashTmp": False,
+            "networkAccess": False,
+        }
     return None
 
 
@@ -247,12 +265,20 @@ def _default_supplement_prompt(queued, has_schema):
 def run(ws, state, save_fn, launcher, requested, artifact_dir, inbox_target,
         prompt, on_line, *, sandbox="workspace-write", output_schema=None,
         timeout=900, cancel=None, supplement_prompt_builder=None,
-        verify_external_thread=False):
+        verify_external_thread=False, extra_env=None, extra_writable_roots=None,
+        on_progress=None, soft_brake=True):
     from routing import verify_provider
     from backends.usage import RoundUsage
     import inbox
 
     usage = RoundUsage(artifact_dir)
+    effective_timeout = float(timeout or 900)
+    run_started = time.monotonic()
+    soft_brake_enabled = bool(soft_brake and effective_timeout >= 60.0)
+    soft_brake_sent = False
+    grace_added = 0.0
+    grace_cap = min(180.0, max(30.0, effective_timeout * 0.15)) if soft_brake_enabled else 0.0
+    last_heartbeat = run_started
 
     def on_pid(pid, started):
         if started:
@@ -264,7 +290,7 @@ def run(ws, state, save_fn, launcher, requested, artifact_dir, inbox_target,
             save_fn()
 
     with Client(ws.root_path, launcher, artifact_dir, requested=requested,
-                timeout=timeout, cancel=cancel, on_pid=on_pid) as rpc:
+                timeout=timeout, cancel=cancel, on_pid=on_pid, extra_env=extra_env) as rpc:
         atomic_json(artifact_dir / "invocation.json", {
             "backend": "app-server", "argv": rpc.argv, "cwd": str(ws.root_path),
             "sandbox": sandbox, "started_at": now(), "codex_requested": requested,
@@ -320,7 +346,8 @@ def run(ws, state, save_fn, launcher, requested, artifact_dir, inbox_target,
             backend_model=result.get("model"), backend_effort=result.get("reasoningEffort"),
             active_turn_id=None,
         )
-        completed, texts = {}, {}
+        completed, texts, latest_msg, partial_chunks = {}, {}, {}, {}
+        active_commands = 0
         with (artifact_dir / "codex.jsonl").open("wb") as stream:
             def emit(event):
                 raw = (json.dumps(event, ensure_ascii=False) + "\n").encode("utf-8")
@@ -329,6 +356,7 @@ def run(ws, state, save_fn, launcher, requested, artifact_dir, inbox_target,
             emit({"type": "thread.started", "thread_id": thread_id})
 
             def notify(event):
+                nonlocal active_commands
                 m, args = event.get("method"), event.get("params") or {}
                 if args.get("threadId") != thread_id:
                     return
@@ -349,11 +377,26 @@ def run(ws, state, save_fn, launcher, requested, artifact_dir, inbox_target,
                     active = state.get("active_turn_id")
                     if active and args.get("turnId") == active:
                         usage.update(args)
+                elif m == "item/agentMessage/delta":
+                    delta = args.get("delta")
+                    tid_ev = args.get("turnId") or state.get("active_turn_id")
+                    if isinstance(delta, str) and delta and tid_ev:
+                        buf = partial_chunks.setdefault(tid_ev, [])
+                        if sum(len(x) for x in buf) < 32768:
+                            buf.append(delta)
                 elif m in ("item/started", "item/completed"):
                     item = args.get("item") or {}
                     typ = item.get("type")
-                    if typ == "agentMessage" and item.get("phase") == "final_answer":
-                        texts[args.get("turnId")] = item.get("text")
+                    tid_ev = args.get("turnId") or state.get("active_turn_id")
+                    if typ == "commandExecution":
+                        if m == "item/started":
+                            active_commands += 1
+                        else:
+                            active_commands = max(0, active_commands - 1)
+                    if typ == "agentMessage" and m == "item/completed" and isinstance(item.get("text"), str):
+                        latest_msg[tid_ev] = item["text"]
+                        if item.get("phase") == "final_answer":
+                            texts[tid_ev] = item["text"]
                     elif typ in ("commandExecution", "fileChange"):
                         emit({"type": "item." + m.split("/")[1], "item": {
                             "type": "command_execution" if typ == "commandExecution" else "file_change",
@@ -377,7 +420,7 @@ def run(ws, state, save_fn, launcher, requested, artifact_dir, inbox_target,
                 }
                 if output_schema is not None:
                     turn_params["outputSchema"] = output_schema
-                turn_policy = _turn_sandbox_policy(sandbox)
+                turn_policy = _turn_sandbox_policy(sandbox, cwd=ws.root_path, extra_writable_roots=extra_writable_roots)
                 if turn_policy is not None:
                     turn_params["sandboxPolicy"] = turn_policy
                 if requested.get("model"):
@@ -398,9 +441,40 @@ def run(ws, state, save_fn, launcher, requested, artifact_dir, inbox_target,
                                                   turn_id=tid, delivery_action="queue"))
 
                     def tick():
-                        nonlocal interrupt_requested, seen
+                        nonlocal interrupt_requested, seen, soft_brake_sent, grace_added, last_heartbeat
                         if tid in completed or interrupt_requested:
                             return
+                        now_mono = time.monotonic()
+                        if on_progress and (now_mono - last_heartbeat >= 15.0):
+                            last_heartbeat = now_mono
+                            on_progress({"kind": "heartbeat"})
+                        if soft_brake_enabled and not soft_brake_sent and (now_mono - run_started) >= effective_timeout * 0.85:
+                            soft_brake_sent = True
+                            state["soft_brake_at"] = now()
+                            save_fn("soft_brake_sent")
+                            if on_progress:
+                                on_progress({"kind": "heartbeat", "stage": "wrapping_up"})
+                            try:
+                                rpc.call("turn/steer", {
+                                    "threadId": thread_id,
+                                    "expectedTurnId": tid,
+                                    "input": [{"type": "text", "text": (
+                                        "Time budget notice: ~15% time remains before timeout. "
+                                        "Finish your current verification step and provide a concise summary of "
+                                        "completed work, changed files, test status, and any remaining items."
+                                    )}],
+                                }, timeout=10)
+                            except (RpcError, WorkflowError):
+                                pass
+                        if (soft_brake_enabled and active_commands > 0 and grace_added < grace_cap
+                                and (rpc.deadline - now_mono) <= 2.0):
+                            step = min(30.0, grace_cap - grace_added)
+                            rpc.deadline += step
+                            grace_added += step
+                            state["grace_seconds_added"] = int(grace_added)
+                            save_fn("timeout_grace_extended")
+                            if on_progress:
+                                on_progress({"kind": "heartbeat", "stage": "grace_extension"})
                         for path, candidate in inbox.records(window, "pending"):
                             if tid in completed or interrupt_requested:
                                 break
@@ -464,6 +538,18 @@ def run(ws, state, save_fn, launcher, requested, artifact_dir, inbox_target,
                 except BaseException:
                     inbox.drain(inbox_target, state, window, allow_queue=False,
                                 reason="Turn outcome needs reconciliation; message was not submitted.")
+                    msg_path = artifact_dir / "last-message.md"
+                    if not msg_path.is_file():
+                        partial = latest_msg.get(tid) or "".join(partial_chunks.get(tid, []))
+                        if isinstance(partial, str) and partial.strip():
+                            try:
+                                msg_path.write_text(
+                                    "[Partial assistant progress captured before timeout/interruption]\n\n"
+                                    + partial.strip() + "\n",
+                                    encoding="utf-8",
+                                )
+                            except OSError:
+                                pass
                     raise
 
                 if status == "completed":

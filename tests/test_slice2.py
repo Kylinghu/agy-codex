@@ -222,7 +222,8 @@ class Slice2SlimmingTests(unittest.TestCase):
             self.assertTrue(res["changed"])
             self.assertIsNotNone(res["backup"])
             self.assertFalse(stale.exists(), "Stale file should be removed during in-place sync")
-            self.assertEqual(json.loads((target / "plugin.json").read_text(encoding="utf-8"))["version"], "0.3.0")
+            expected_ver = json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"]
+            self.assertEqual(json.loads((target / "plugin.json").read_text(encoding="utf-8"))["version"], expected_ver)
             self.assertTrue((Path(res["backup"]) / "skills" / "agy-codex" / "scripts" / "obsolete_v02.py").is_file())
 
 

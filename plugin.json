@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "agy-codex",
   "displayName": "AGY Codex",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Unified Gemini + Codex CLI dual-model agent for Antigravity: lightweight native Thread execution (Git & non-Git), autonomous progression, cognitive independence, live inbox control, and optional Strict Workflow.",
   "author": {
     "name": "Kylinghu",

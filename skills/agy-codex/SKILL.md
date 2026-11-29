@@ -53,6 +53,9 @@ Both `--cwd` and `--repo` are accepted across all commands (Git and non-Git work
 # Incremental continuation on the same native Thread (RUN_ID, THREAD_ID, or workspace 'last')
 & $PYTHON "$SKILL_DIR/scripts/user_cli.py" run --cwd "$WORKSPACE" --resume RUN_ID --prompt "Delta / next step" --json
 
+# Clean cross-provider/cross-model handoff (starts a fresh Thread with prior summary/files/git status; use after 429 or stuck Thread)
+& $PYTHON "$SKILL_DIR/scripts/user_cli.py" run --cwd "$WORKSPACE" --handoff-from RUN_ID --model "agentrouter/gpt-6.2-sol" --effort high --prompt "Continue remaining items" --json
+
 # Fresh read-only analysis or isolated review (real sandbox=read-only)
 & $PYTHON "$SKILL_DIR/scripts/user_cli.py" run --cwd "$WORKSPACE" --read-only --prompt-file review.md --json
 
@@ -72,18 +75,21 @@ Both `--cwd` and `--repo` are accepted across all commands (Git and non-Git work
 
 - Launch `user_cli.py run` directly via `run_command` (`WaitMsBeforeAsync=10000`, `NotificationTimeoutSeconds=120`). Never write polling loops; wait for host completion wakeup.
 - Check live progress on demand via `manage_task(status)` or `user_cli.py status`. Use `manage_task(kill)` for hard cancel (`WindowsJob` cleans the full process tree and releases locks).
-- If a run ends with `status: "unknown"` (`turn_pending: true`), run `user_cli.py status --reconcile` before starting another run; never blindly replay an ambiguous turn.
+- **Tiered default timeouts & soft wrap-up**: When `--timeout` is omitted, `user_cli.py run` scales timeout by effort/tier (`low` 900s, `medium` 1200s, `high`/`standard` 1800s, `xhigh`/`heavy` 2400s), sends a wrap-up steer at 85% budget, grants bounded grace while a command/test is actively running, preserves partial assistant progress, and auto-reconciles timed-out App Server turns.
+- If a run still ends with `status: "unknown"` (`turn_pending: true`), run `user_cli.py status --reconcile` before resuming; never blindly replay an ambiguous turn.
+- On Windows `workspace-write`, runtime automatically allocates an isolated out-of-worktree `TEMP`/`TMP` directory (added to sandbox `writableRoots`) and cleans it from the unsandboxed host side on exit. (Note: CPython 3.12 `tempfile.mkdtemp()` sets restricted `0o700` ACLs on Windows that strip sandbox SID inheritance; prefer `os.mkdir`/`Path.mkdir` under `%TEMP%` when writing sandbox-safe Python test fixtures.)
+- **Verify Git root early**: When working inside a nested project subdirectory, check `git rev-parse --show-toplevel` upfront so workspace scope, diffs, and cleanup target the true repository root.
 - If an active/recoverable Strict Ticket or unfinished Plan owns a Git worktree, continue or stop it rather than bypassing it with a lightweight write run.
 
 ## 4. Models, Domain Tools & Verification Honesty
 
-- **Choose model/effort tier by real task difficulty (do not over-optimize for `economy`)**:
+- **Choose model/effort tier and per-run scope by real task difficulty (do not over-optimize for `economy` or pack 4–5 subsystems into one turn)**:
   - Simple, explicit, mechanical edits → `economy`
   - Ordinary feature work or non-trivial bug fixes → `standard`
-  - Multi-module refactors or complex technical decisions → `standard` or `heavy`
+  - Multi-module refactors → split into focused phases and run implementation at `--effort high` (reserve `xhigh` for upfront architecture review or hardest root-cause audits)
   - High-stakes independent audits or hard root-cause investigations → `heavy`
   - If a low tier hits a false blocker or clear capability shortfall, push back on the **same Thread** (`--resume`) and upgrade the tier instead of retrying blindly.
-  - Query `user_cli.py models --json` only when needed (cached with TTL; `--refresh` forces live RPC), honor explicit user requests and `allowed_providers`, and never edit Codex global config.
+  - **Check quota before heavy runs**: Inspect `user_cli.py models --json` (`quota_status` + per-model `cli_args`) before launching long multi-phase runs, and heed pre-flight `quota_warning` (`>= 90%`). If a Thread hits 429 on compaction/resume, switch immediately with `--handoff-from <RUN_ID|last>` onto an alternative model/route rather than stalling on the exhausted provider. Never edit Codex global config.
 - Reuse project `AGENTS.md`, domain Skills (HWB, Office, etc.), and MCP tools. When a task specifically depends on Office libraries (`python-docx`, `openpyxl`, etc.), probe once upfront rather than building a global startup gate or letting Codex hand-roll fragile OOXML.
 - Office COM restrictions (such as `0x80080005`) have been observed under Windows sandboxes; if actually encountered, do not blindly retry COM loops or auto-escalate permissions. Separate artifact defects, validation failures, and validation environment limits.
 - `status: "completed"` means the Codex Turn ended, not that the user's objective or checks passed. Verify proportionately, continue autonomously if authorized work remains, and report measured Codex usage separately from unavailable AGY usage.

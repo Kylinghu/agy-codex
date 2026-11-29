@@ -68,6 +68,12 @@ class CliProgress:
                     self.files.add(path)
             self.state["changed_file_count"] = len(self.files)
             self.state["recent_files"] = [_sanitize_name(n) for n in sorted(self.files)[-3:]]
+        elif kind == "heartbeat":
+            if "stage" in event:
+                self.state["stage"] = event["stage"]
+            self.state["last_heartbeat_at"] = now()
+            self._flush(force=True)
+            return
         else:
             return
         self.state["last_event_at"] = now()

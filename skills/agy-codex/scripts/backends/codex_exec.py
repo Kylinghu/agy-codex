@@ -3,7 +3,8 @@ from runtime import atomic_json, codex_exec_flags, now, run_process
 
 
 def run(ws, state, save_fn, launcher, requested, artifact_dir, prompt, on_line, *,
-        sandbox="workspace-write", output_schema_path=None, timeout=900, cancel=None):
+        sandbox="workspace-write", output_schema_path=None, timeout=900, cancel=None,
+        extra_env=None):
     argv = [*launcher, "-a", "never", "-s", sandbox, "exec"]
     thread_id = state.get("thread_id")
     if thread_id:
@@ -37,4 +38,5 @@ def run(ws, state, save_fn, launcher, requested, artifact_dir, prompt, on_line, 
         ws.root_path, argv, prompt,
         artifact_dir / "codex.jsonl", artifact_dir / "stderr.log",
         on_line=on_line, on_pid=on_pid, timeout=timeout, cancel=cancel,
+        extra_env=extra_env,
     )

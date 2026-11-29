@@ -20,7 +20,7 @@ import threading
 import time
 import uuid
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 SANDBOX_MODES = ("read-only", "workspace-write", "danger-full-access")
 
 _scripts_dir = str(Path(__file__).resolve().parent)
@@ -253,6 +253,7 @@ class EventSummary:
     def __init__(self):
         self.data = {"session_id": None, "completed": False, "failed": False,
                      "invalid_lines": 0, "commands": [], "changed_files": [], "errors": [], "usage": {}}
+        self._changed_seen = set()
 
     def feed(self, raw):
         try:
@@ -284,8 +285,60 @@ class EventSummary:
             if item.get("type") == "command_execution":
                 self.data["commands"].append({k: item.get(k) for k in ("command", "exit_code", "status")})
             elif item.get("type") == "file_change":
-                self.data["changed_files"].extend(c.get("path", "") for c in item.get("changes", []))
+                for c in item.get("changes", []):
+                    path = c.get("path", "")
+                    if isinstance(path, str) and path and path not in self._changed_seen:
+                        self._changed_seen.add(path)
+                        self.data["changed_files"].append(path)
         return event
+
+
+def default_timeout_for(requested=None, tier=None):
+    """Tiered default timeout so heavy/high-effort tasks are not prematurely killed at 900s."""
+    effort = (requested or {}).get("reasoning_effort")
+    if effort in ("xhigh", "max", "ultra") or tier == "heavy":
+        return 2400
+    if effort == "high" or tier == "standard":
+        return 1800
+    if effort == "medium":
+        return 1200
+    return 900
+
+
+def _rmtree_force(path):
+    """Host-side cleanup resilient to read-only files left by Windows sandboxed tools."""
+    import stat
+
+    def _on_error(func, p, _exc_info):
+        try:
+            os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
+            func(p)
+        except OSError:
+            pass
+
+    if Path(path).exists():
+        shutil.rmtree(path, onerror=_on_error)
+
+
+@contextlib.contextmanager
+def isolated_temp_dir(run_id, *, sandbox="workspace-write", enabled=None):
+    """Allocate a per-run scratch TEMP/TMP outside the Git worktree & .git, cleaned by host."""
+    use_iso = (os.name == "nt" and sandbox == "workspace-write") if enabled is None else bool(enabled)
+    if not use_iso:
+        yield None
+        return
+    base = plugin_state_root() / "run-temp"
+    temp_dir = base / _valid_run_id(run_id)
+    temp_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        yield temp_dir
+    finally:
+        try:
+            _rmtree_force(temp_dir)
+            if base.is_dir() and not any(base.iterdir()):
+                base.rmdir()
+        except OSError:
+            pass
 
 
 def codex_settings(*layers):
@@ -554,12 +607,14 @@ def acquire_writer_lease(ws, run_id, *, sandbox="workspace-write", allow_strict=
 
 
 def run_process(cwd, argv, prompt, stdout_path, stderr_path, *,
-                on_line=None, on_pid=None, timeout=900, cancel=None):
+                on_line=None, on_pid=None, timeout=900, cancel=None, extra_env=None):
     """Run an owned child process tree with Windows Job containment or POSIX process group."""
     if cancel is not None and cancel.is_set():
         raise Interrupted("Execution was canceled before process startup; inspect saved state before continuing.")
     env = os.environ.copy()
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    if extra_env:
+        env.update(extra_env)
     opts = {"start_new_session": True} if os.name != "nt" else {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
     q = queue.Queue()
     Path(stdout_path).parent.mkdir(parents=True, exist_ok=True)
@@ -745,6 +800,73 @@ def resolve_resume(ws, resume_spec, *, requested_provider=None):
     return {"thread_id": target, "continued_from": None, "prior_provider": requested_provider, "external": True}
 
 
+def build_handoff_context(ws, handoff_spec):
+    """Extract compact objective, changed files, and latest status from a prior Run for clean cross-provider handoff."""
+    if not isinstance(handoff_spec, str) or not handoff_spec.strip():
+        raise WorkflowError("--handoff-from must be a nonempty Run ID or 'last'.")
+    target = handoff_spec.strip()
+    all_runs = list_runs(ws, limit=0)
+    if target == "last":
+        if not all_runs:
+            raise WorkflowError("No saved Run exists in this workspace to hand off from.")
+        source = all_runs[0]
+    else:
+        source = next((r for r in all_runs if r.get("run_id") == target), None)
+        if source is None:
+            raise WorkflowError(f"Saved Run not found in this workspace for handoff: {target}")
+
+    art = Path(source["artifact_dir"]) if source.get("artifact_dir") else run_dir_for(ws, source["run_id"])
+    prompt_excerpt = ""
+    if (art / "prompt.txt").is_file():
+        raw_p = (art / "prompt.txt").read_text(encoding="utf-8", errors="replace").strip()
+        prompt_excerpt = raw_p[:1200] + ("..." if len(raw_p) > 1200 else "")
+    changed_files = []
+    last_commands = []
+    if (art / "summary.json").is_file():
+        try:
+            sdata = read_json(art / "summary.json")
+            seen = set()
+            for f in sdata.get("changed_files") or []:
+                if isinstance(f, str) and f and f not in seen:
+                    seen.add(f)
+                    changed_files.append(f)
+            last_commands = (sdata.get("commands") or [])[-5:]
+        except (OSError, ValueError):
+            pass
+    last_msg = ""
+    if (art / "last-message.md").is_file():
+        raw_m = (art / "last-message.md").read_text(encoding="utf-8", errors="replace").strip()
+        last_msg = raw_m[-2000:] if len(raw_m) > 2000 else raw_m
+    git_lines = []
+    if ws.is_git:
+        try:
+            st_out = git(ws.root_path, "status", "--short", allowed=(0,)).decode("utf-8", "replace").splitlines()
+            git_lines = st_out[:40]
+        except (WorkflowError, OSError, subprocess.SubprocessError):
+            pass
+
+    lines = [
+        f"[HANDOFF CONTEXT FROM {source['run_id']} (fresh Thread — prior provider/session is NOT reused)]",
+        f"- Prior status: {source.get('status')} | Prior model/provider: {source.get('codex_requested')} / {source.get('model_provider')}",
+    ]
+    if source.get("error"):
+        lines.append(f"- Prior error/stop reason: {source['error']}")
+    if prompt_excerpt:
+        lines.append(f"- Prior objective excerpt:\n{prompt_excerpt}")
+    if changed_files:
+        lines.append("- Recorded changed files: " + ", ".join(changed_files[:40]))
+    if last_commands:
+        cmd_summary = [f"{c.get('command')} (exit={c.get('exit_code')})" for c in last_commands if c.get("command")]
+        if cmd_summary:
+            lines.append("- Recent commands: " + " ; ".join(cmd_summary))
+    if git_lines:
+        lines.append("- Current `git status --short`:\n" + "\n".join(git_lines))
+    if last_msg:
+        lines.append(f"- Latest recorded worker status/message:\n{last_msg}")
+    lines.append("[END HANDOFF CONTEXT — verify current files on disk before continuing.]\n")
+    return source["run_id"], "\n".join(lines)
+
+
 def make_run_id():
     return f"RUN-{time.strftime('%Y%m%d-%H%M%S', time.gmtime())}-{uuid.uuid4().hex[:6]}"
 
@@ -813,6 +935,7 @@ def execute_run(
     inbox_dir=None,
     inbox_target=None,
     resume=None,
+    handoff_from=None,
     session_id=None,
     continued_from=None,
     prior_provider=None,
@@ -822,7 +945,7 @@ def execute_run(
     sandbox="workspace-write",
     output_schema=None,
     codex_cmd=None,
-    timeout=900,
+    timeout=None,
     cancel=None,
     on_progress=None,
     on_event=None,
@@ -836,11 +959,15 @@ def execute_run(
     update_latest=True,
     supplement_prompt_builder=None,
     queue_turns=0,
+    auto_reconcile=False,
+    isolate_temp=None,
 ):
     """Single shared execution core used by both lightweight CLI and Strict Controller."""
     validate_sandbox(sandbox)
     if not isinstance(prompt, str) or not prompt.strip():
         raise WorkflowError("Prompt must be nonempty.")
+    if resume is not None and handoff_from is not None:
+        raise WorkflowError("Cannot combine --resume and --handoff-from; use --handoff-from to start a clean Thread.")
     cancel = cancel or threading.Event()
     _persist_workspace_meta(ws)
 
@@ -850,12 +977,18 @@ def execute_run(
     cfg = load_config(ws.state_dir)
     tier_settings = select(ws.state_dir, tier) if tier is not None else select(ws.state_dir)
     requested = codex_settings(tier_settings, cfg["codex"], codex)
+    effective_timeout = int(timeout) if timeout is not None else default_timeout_for(requested, tier)
     if backend_override is not None:
         if backend_override not in ("auto", "app-server", "exec"):
             raise WorkflowError("backend must be auto, app-server, or exec.")
         backend = backend_override
     else:
         backend = cfg.get("backend", "exec" if codex_cmd else "auto")
+
+    handed_off_from = None
+    if handoff_from is not None:
+        handed_off_from, handoff_header = build_handoff_context(ws, handoff_from)
+        prompt = handoff_header + "\n" + prompt
 
     external_thread = False
     if resume is not None:
@@ -899,6 +1032,7 @@ def execute_run(
         "thread_id": None if external_thread else session_id,
         "requested_external_thread_id": session_id if external_thread else None,
         "continued_from": continued_from,
+        "handed_off_from": handed_off_from,
         "workspace_key": ws.workspace_key,
         "cwd": str(ws.root_path),
         "is_git": ws.is_git,
@@ -908,6 +1042,7 @@ def execute_run(
         "model_provider": prior_provider,
         "codex_requested": requested,
         "sandbox": sandbox,
+        "timeout_seconds": effective_timeout,
         "status": "running",
         "turn_pending": False,
         "active_turn_id": None,
@@ -986,42 +1121,48 @@ def execute_run(
 
         try:
             from backends import codex_app_server, codex_exec
-            if backend == "exec":
-                rc = codex_exec.run(
-                    ws=ws, state=state, save_fn=_save, launcher=launcher,
-                    requested=requested, artifact_dir=artifact_dir, prompt=prompt,
-                    on_line=on_line, sandbox=sandbox, output_schema_path=schema_path,
-                    timeout=timeout, cancel=cancel,
-                )
-            else:
-                try:
-                    rc = codex_app_server.run(
-                        ws=ws, state=state, save_fn=_save, launcher=launcher,
-                        requested=requested, artifact_dir=artifact_dir,
-                        inbox_target=inbox_target, prompt=prompt, on_line=on_line,
-                        sandbox=sandbox, output_schema=output_schema,
-                        timeout=timeout, cancel=cancel,
-                        supplement_prompt_builder=supplement_prompt_builder,
-                        verify_external_thread=external_thread,
-                    )
-                except codex_app_server.StartupUnavailable as exc:
-                    if backend != "auto" or state.get("turn_pending"):
-                        raise
-                    if external_thread:
-                        raise WorkflowError(
-                            "App Server unavailable; refusing to fall back to exec for an unverified external Thread ID."
-                        ) from exc
-                    if policy(ws.state_dir)["allowed_providers"]:
-                        verify_provider(ws.state_dir, requested.get("model_provider"))
-                    atomic_json(artifact_dir / "backend-fallback.json", {
-                        "reason": str(exc), "from": "app-server", "to": "exec", "before_turn": True,
-                    })
+            with isolated_temp_dir(run_id, sandbox=sandbox, enabled=isolate_temp) as temp_dir:
+                extra_env = {"TEMP": str(temp_dir), "TMP": str(temp_dir), "TMPDIR": str(temp_dir)} if temp_dir else None
+                extra_roots = [str(temp_dir)] if temp_dir else None
+                state["isolated_temp"] = bool(temp_dir)
+                if backend == "exec":
                     rc = codex_exec.run(
                         ws=ws, state=state, save_fn=_save, launcher=launcher,
                         requested=requested, artifact_dir=artifact_dir, prompt=prompt,
                         on_line=on_line, sandbox=sandbox, output_schema_path=schema_path,
-                        timeout=timeout, cancel=cancel,
+                        timeout=effective_timeout, cancel=cancel, extra_env=extra_env,
                     )
+                else:
+                    try:
+                        rc = codex_app_server.run(
+                            ws=ws, state=state, save_fn=_save, launcher=launcher,
+                            requested=requested, artifact_dir=artifact_dir,
+                            inbox_target=inbox_target, prompt=prompt, on_line=on_line,
+                            sandbox=sandbox, output_schema=output_schema,
+                            timeout=effective_timeout, cancel=cancel,
+                            supplement_prompt_builder=supplement_prompt_builder,
+                            verify_external_thread=external_thread,
+                            extra_env=extra_env, extra_writable_roots=extra_roots,
+                            on_progress=on_progress,
+                        )
+                    except codex_app_server.StartupUnavailable as exc:
+                        if backend != "auto" or state.get("turn_pending"):
+                            raise
+                        if external_thread:
+                            raise WorkflowError(
+                                "App Server unavailable; refusing to fall back to exec for an unverified external Thread ID."
+                            ) from exc
+                        if policy(ws.state_dir)["allowed_providers"]:
+                            verify_provider(ws.state_dir, requested.get("model_provider"))
+                        atomic_json(artifact_dir / "backend-fallback.json", {
+                            "reason": str(exc), "from": "app-server", "to": "exec", "before_turn": True,
+                        })
+                        rc = codex_exec.run(
+                            ws=ws, state=state, save_fn=_save, launcher=launcher,
+                            requested=requested, artifact_dir=artifact_dir, prompt=prompt,
+                            on_line=on_line, sandbox=sandbox, output_schema_path=schema_path,
+                            timeout=effective_timeout, cancel=cancel, extra_env=extra_env,
+                        )
 
             summary.data["exit_code"] = rc
             atomic_json(artifact_dir / "summary.json", summary.data)
@@ -1060,6 +1201,32 @@ def execute_run(
                 state["status"] = "failed"
             state["ended_at"] = now()
             _save("run_aborted")
+            is_timeout = isinstance(exc, Interrupted) and "timeout" in str(exc).lower()
+            if (auto_reconcile and is_timeout and state.get("backend") == "app-server"
+                    and state.get("turn_pending") and state.get("thread_id")
+                    and state.get("active_turn_id") and not cancel.is_set()):
+                try:
+                    reconciled = reconcile_run(
+                        ws, run_id, codex_cmd=launcher, timeout=25,
+                        on_state_sync=on_state_sync, inbox_target=inbox_target,
+                    )
+                    reconciled["auto_reconciled"] = True
+                    if reconciled.get("status") == "completed":
+                        reconciled["error"] = None
+                    save_run(ws, reconciled, "auto_reconcile_done")
+                    state = reconciled
+                    if saved_summary.is_file():
+                        try:
+                            refreshed = read_json(saved_summary)
+                            if isinstance(refreshed, dict):
+                                refreshed.setdefault("changed_files", summary.data.get("changed_files", []))
+                                refreshed.setdefault("commands", summary.data.get("commands", []))
+                                summary.data = refreshed
+                        except (OSError, ValueError):
+                            pass
+                except Exception as rec_exc:
+                    state["auto_reconcile_error"] = str(rec_exc)
+                    _save("auto_reconcile_failed")
             return state, summary.data
 
 

@@ -72,6 +72,7 @@ def _run_summary(state, summary_data=None):
         "run_id": state["run_id"],
         "thread_id": state.get("thread_id"),
         "continued_from": state.get("continued_from"),
+        "handed_off_from": state.get("handed_off_from"),
         "workspace": state.get("cwd"),
         "is_git": state.get("is_git"),
         "status": state.get("status"),
@@ -79,6 +80,7 @@ def _run_summary(state, summary_data=None):
         "model_provider": state.get("model_provider"),
         "codex_requested": state.get("codex_requested"),
         "sandbox": state.get("sandbox"),
+        "timeout_seconds": state.get("timeout_seconds"),
         "turn_pending": bool(state.get("turn_pending")),
         "active_turn_id": state.get("active_turn_id"),
         "inbox_window": state.get("inbox_window"),
@@ -90,8 +92,12 @@ def _run_summary(state, summary_data=None):
         "started_at": state.get("started_at"),
         "ended_at": state.get("ended_at"),
     }
+    for extra_key in ("auto_reconciled", "auto_reconcile_error", "soft_brake_at", "grace_seconds_added"):
+        if state.get(extra_key) is not None:
+            out[extra_key] = state[extra_key]
     if summary_data is not None:
-        out["changed_files"] = summary_data.get("changed_files", [])
+        raw_files = summary_data.get("changed_files", [])
+        out["changed_files"] = list(dict.fromkeys(f for f in raw_files if isinstance(f, str) and f))
         out["commands_count"] = len(summary_data.get("commands", []))
     progress_path = Path(state["artifact_dir"]) / "progress.json" if state.get("artifact_dir") else None
     if progress_path and progress_path.is_file():
@@ -174,11 +180,17 @@ def _cmd_run(args, ws):
     progress_path = runtime.run_dir_for(ws, run_id) / "progress.json"
     reporter = CliProgress(progress_path, run_id, stream=None if args.quiet else sys.stderr)
 
+    from routing import cached_quota_warning
+    quota_warning = cached_quota_warning(ws.state_dir, requested=codex_override or None)
+    if quota_warning and not args.quiet:
+        print(f"[agy-codex quota {quota_warning['level']}] {quota_warning['message']}", file=sys.stderr, flush=True)
+
     try:
         state, summary_data = execute_run(
             ws, prompt,
             run_id=run_id,
             resume=args.resume,
+            handoff_from=args.handoff_from,
             codex=codex_override or None,
             tier=args.tier,
             backend_override=args.backend,
@@ -189,6 +201,7 @@ def _cmd_run(args, ws):
             cancel=cancel,
             on_progress=reporter.emit,
             owner_kind="lightweight",
+            auto_reconcile=True,
         )
     finally:
         signal.signal(signal.SIGINT, prev_int)
@@ -197,6 +210,8 @@ def _cmd_run(args, ws):
 
     reporter.finish(state["status"])
     out = _run_summary(state, summary_data)
+    if quota_warning:
+        out["quota_warning"] = quota_warning
     if args.json:
         print(json.dumps(out, ensure_ascii=False, indent=2))
     else:
@@ -400,6 +415,8 @@ def main(argv=None):
     run_p.add_argument("--prompt", dest="prompt_text", default=None)
     run_p.add_argument("--prompt-file", default=None)
     run_p.add_argument("--resume", default=None, help="Resume RUN_ID, native THREAD_ID, or 'last'")
+    run_p.add_argument("--handoff-from", dest="handoff_from", default=None,
+                       help="Start a clean new Thread carrying summary/files from a prior RUN_ID or 'last' (allows model/provider switch)")
     run_p.add_argument("--model", default=None)
     run_p.add_argument("--effort", "--reasoning-effort", dest="effort", default=None)
     run_p.add_argument("--provider", default=None)
@@ -408,7 +425,8 @@ def main(argv=None):
     run_p.add_argument("--read-only", action="store_true", help="Run with sandbox=read-only")
     run_p.add_argument("--schema", default=None, help="Optional JSON Schema file path")
     run_p.add_argument("--backend", choices=("auto", "app-server", "exec"), default=None)
-    run_p.add_argument("--timeout", type=int, default=900)
+    run_p.add_argument("--timeout", type=int, default=None,
+                       help="Timeout seconds (default scales by effort/tier: 900s low, 1200s medium, 1800s high/standard, 2400s xhigh/heavy)")
     run_p.add_argument("--codex", default=None)
     run_p.add_argument("--quiet", action="store_true", help="Suppress stderr live progress lines")
     run_p.add_argument("--json", action="store_true")

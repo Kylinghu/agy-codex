@@ -67,6 +67,71 @@ def validate_catalog(requested, models):
         raise WorkflowError(f"Requested effort {effort} is not in the model catalog.")
 
 
+def quota_status(rate_limits, requested=None, *, warn_threshold=90):
+    """Evaluate cached or live Codex rate limits into a concise actionable status."""
+    if not isinstance(rate_limits, dict):
+        return None
+    ordinary = rate_limits.get("ordinaryUsageAllowed")
+    windows = rate_limits.get("rateLimits") if isinstance(rate_limits.get("rateLimits"), dict) else {}
+    primary = windows.get("primary") if isinstance(windows.get("primary"), dict) else {}
+    secondary = windows.get("secondary") if isinstance(windows.get("secondary"), dict) else {}
+    p_pct = primary.get("usedPercent")
+    s_pct = secondary.get("usedPercent")
+    model = (requested or {}).get("model") or ""
+    routed_external = "/" in model and not model.startswith("codex/")
+
+    level = "ok"
+    reasons = []
+    if ordinary is False:
+        level = "critical"
+        reasons.append("ordinaryUsageAllowed=false")
+    if isinstance(p_pct, (int, float)) and p_pct >= warn_threshold:
+        level = "critical" if p_pct >= 100 else ("critical" if level == "critical" else "warning")
+        reasons.append(f"primary={p_pct}%")
+    if isinstance(s_pct, (int, float)) and s_pct >= warn_threshold:
+        level = "critical" if s_pct >= 100 else ("critical" if level == "critical" else "warning")
+        reasons.append(f"secondary={s_pct}%")
+
+    msg = None
+    if level != "ok":
+        detail = ", ".join(reasons)
+        if routed_external:
+            msg = (f"Codex account quota window is high ({detail}); requested model '{model}' may use "
+                   "an external route, but native compaction/resume on the account provider can still hit 429.")
+        else:
+            msg = (f"Codex account quota window is high ({detail}); heavy runs or --resume compaction may hit 429. "
+                   "Consider switching models or using --handoff-from RUN_ID on an alternative route.")
+    return {
+        "level": level,
+        "ordinary_usage_allowed": ordinary,
+        "primary_used_percent": p_pct,
+        "secondary_used_percent": s_pct,
+        "plan_type": windows.get("planType"),
+        "message": msg,
+    }
+
+
+def cached_quota_warning(state_dir, requested=None, *, warn_threshold=90):
+    """Zero-RPC pre-flight check using the existing model catalog TTL cache if present."""
+    from pathlib import Path
+    from runtime import read_json
+    cache_path = Path(state_dir) / "model-catalog-cache.json"
+    if not cache_path.is_file():
+        return None
+    try:
+        cached = read_json(cache_path)
+        data = cached.get("data") if isinstance(cached, dict) else None
+        if not isinstance(data, dict):
+            return None
+        status = quota_status(data.get("rate_limits"), requested=requested, warn_threshold=warn_threshold)
+        if status and status["level"] != "ok":
+            status["cached_at"] = cached.get("cached_at")
+            return status
+    except (OSError, ValueError):
+        return None
+    return None
+
+
 def discover(rpc, state_dir, cwd, provider=None, *, include_rates=True):
     from runtime import WorkflowError
     from backends.codex_app_server import RpcError
@@ -96,18 +161,38 @@ def discover(rpc, state_dir, cwd, provider=None, *, include_rates=True):
         except (RpcError, Interrupted):
             if rpc.cancel.is_set():
                 raise
+    pol = policy(state_dir)
+    allowed = pol.get("allowed_providers") or []
+    provider_allowed = (not allowed) or (provider in allowed)
+    rate_limits_out = None if rates is None else {
+        "ordinaryUsageAllowed": rates.get("ordinaryUsageAllowed"),
+        "rateLimits": {k: (rates.get("rateLimits") or {}).get(k)
+                       for k in ("primary", "secondary", "planType")},
+    }
+    models_out = []
+    for m in catalog:
+        if not isinstance(m, dict):
+            continue
+        entry = {k: m.get(k) for k in ("id", "model", "displayName",
+                 "defaultReasoningEffort", "supportedReasoningEfforts", "isDefault")}
+        mid = entry.get("model") or entry.get("id")
+        cli_args = []
+        if provider:
+            cli_args += ["--provider", provider]
+        if mid:
+            cli_args += ["--model", mid]
+        entry["provider"] = provider
+        entry["allowed_by_policy"] = provider_allowed
+        entry["cli_args"] = cli_args
+        models_out.append(entry)
     # Only expose noncredential fields, never native config layers or provider URLs.
     return {"default_model": config.get("model"), "default_provider": provider,
             "default_effort": config.get("model_reasoning_effort"),
             "providers": [x.get("id") if isinstance(x, dict) else x for x in providers],
-            "models": [{k: m.get(k) for k in ("id", "model", "displayName",
-                        "defaultReasoningEffort", "supportedReasoningEfforts", "isDefault")}
-                       for m in catalog if isinstance(m, dict)],
-            "rate_limits": None if rates is None else {
-                "ordinaryUsageAllowed": rates.get("ordinaryUsageAllowed"),
-                "rateLimits": {k: (rates.get("rateLimits") or {}).get(k)
-                               for k in ("primary", "secondary", "planType")}},
-            "catalog_is_not_entitlement": True, "routing": policy(state_dir)}
+            "models": models_out,
+            "rate_limits": rate_limits_out,
+            "quota_status": quota_status(rate_limits_out),
+            "catalog_is_not_entitlement": True, "routing": pol}
 
 
 CATALOG_TTL_SECONDS = 600
