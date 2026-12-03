@@ -23,10 +23,14 @@ def files(path):
             and p.suffix != ".pyc" and p.name != MARKER}
 
 
+def _is_windows():
+    return os.name == "nt"
+
+
 def _linked(path):
     if path.is_symlink() or getattr(path, "is_junction", lambda: False)():
         return True
-    if os.name == "nt":
+    if _is_windows():
         try:
             tag = getattr(path.lstat(), "st_reparse_tag", 0)
         except FileNotFoundError:
@@ -138,7 +142,7 @@ def install(*, home=None, project=None, uninstall=False):
             try:
                 os.replace(target, backup)
             except PermissionError as exc:
-                if os.name != "nt" or getattr(exc, "winerror", None) not in (None, 5, 32):
+                if not _is_windows() or getattr(exc, "winerror", None) not in (None, 5, 32):
                     raise
                 # Antigravity Desktop on Windows holds a watcher handle on plugins/agy-codex,
                 # blocking top-level rename; back up by copy and sync contents in place.

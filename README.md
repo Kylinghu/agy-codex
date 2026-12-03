@@ -1,4 +1,4 @@
-# AGY Codex (v0.3.0)
+# AGY Codex
 
 **面向 Google Antigravity 的统一双模型 Agent：Gemini 负责意图理解与任务推进，OpenAI Codex CLI 承担自主工程实施。**
 
@@ -9,6 +9,8 @@ AGY Codex 是一个 **Antigravity 原生插件 + 可选主 Agent**：
 
 ---
 
+当前版本：**v0.3.1**。版本变更见 [CHANGELOG.md](CHANGELOG.md)。
+
 ## 核心特性
 
 - **意图中介与自主推进**：Gemini 作为唯一用户沟通入口，将模糊需求/体验反馈转化为工程目标，自主消化常规决策与伪阻塞纠偏，避免反复催促“继续”。
@@ -16,6 +18,7 @@ AGY Codex 是一个 **Antigravity 原生插件 + 可选主 Agent**：
 - **Git 与非 Git 通用运行时**：普通工程目录、中文路径、文档/资料目录均可直接使用；所有运行状态与证据保存在 `~/.gemini/config/agy-codex/workspaces/`（或 Git 仓库 `<git-dir>/superagent/`），绝不污染用户交付目录。
 - **原生 Thread 上下文复用**：连续关联任务通过 `--resume last / RUN_ID / THREAD_ID` 复用同一 Codex Thread，避免重复探索与反复解析原始资料；内置 `models` 目录 TTL 缓存（`--refresh` 强制刷新）。
 - **实时调控与安全进程管束**：运行期支持无锁 Maildir Inbox（`steer` / `queue` / `interrupt`）；Windows 下通过 Job Object (`KILL_ON_JOB_CLOSE`) 与启动门控管束完整子进程树，取消即清理并释放写租约。
+- **超时软收尾与跨模型交接**：轻量运行按任务档位设置默认超时，在预算的 85% 时尝试发送收尾指令，活动命令可获得有限宽限；支持 `--handoff-from` 以新 Thread 继续先前任务，并提供缓存配额预警。
 - **可选 Strict 契约模式**：支持脏工作树（`files-v1` 字节基线）、`allowed_paths` 范围控制、独立验收与有限有序计划（`T-01 → T-02 → ...`）断点恢复。
 
 ## 架构概览
@@ -91,9 +94,9 @@ agy plugin list
 
 | 你对 AGY Codex 说 | 内部行为 |
 | :--- | :--- |
-| “修复配置导入失败，兼容已有格式。” | 检查项目约定、生成任务范围与验收命令，交由 Codex 实施并由 Gemini 只读复审。 |
+| “修复配置导入失败，兼容已有格式。” | 默认轻量执行：Codex 实施，Gemini 按风险与任务规模验证。 |
 | “按 PLAN.md 的 T-01 到 T-05 顺序完成。” | 冻结计划内任务合同与依赖顺序，在同一次工作流中逐项实施、复审，通过后自动进入下一项。 |
-| “继续。” | 优先恢复当前未完成的计划或任务（沿用原 Codex Session 与剩余轮数）。 |
+| “继续。” | 轻量任务优先复用原 Thread；若已有 Strict Ticket/Plan，则按原契约恢复。 |
 | “进度怎样？” | 只读读取本地任务状态与 `progress.json`，不启动新实现或复审。 |
 | “按你推荐的兼容方案做。” | 校验对应待决问题与当前轮次后，记录实际回答并恢复原 Session。 |
 | “这个计划不做了，保留已有修改。” | 显式停止计划推进（`stop_plan`），保留已完成的成果与诊断证据。 |
@@ -102,11 +105,11 @@ agy plugin list
 
 ## 本地状态与安全边界
 
-- **状态存储**：所有控制器元数据保存在目标仓库的 `<git-dir>/superagent/` 下（包含 `plans/`、`tickets/`、基线快照、独立测试日志与 `diff.patch`），不污染用户工作区文件，也不随插件目录删除而丢失。
+- **Strict 状态存储**：严格模式控制器元数据保存在目标仓库的 `<git-dir>/superagent/` 下（包含 `plans/`、`tickets/`、基线快照、独立测试日志与 `diff.patch`），不污染用户工作区文件，也不随插件目录删除而丢失。
 - **Git 纪律**：本工具**绝不自动执行** `git add`、`commit`、`push`、`merge`、`reset`、`clean` 或切换分支。
-- **范围控制 (`allowed_paths`)**：路径从仓库根开始匹配；支持相对文件、目录前缀（`src/` 或 `src`）、Glob（`tests/test_*.py`、`**/*.ts`）以及整个仓库（`.`）。`*`、`?`、字符组只匹配单个路径段，`**` 匹配零层或多层目录。
+- **Strict 范围控制 (`allowed_paths`)**：路径从仓库根开始匹配；支持相对文件、目录前缀（`src/` 或 `src`）、Glob（`tests/test_*.py`、`**/*.ts`）以及整个仓库（`.`）。`*`、`?`、字符组只匹配单个路径段，`**` 匹配零层或多层目录。
 - **被 Git 忽略的目标文件**：在 `allowed_paths` 中明确写出文件路径（例如 `local-config.json`），即使文件尚未创建也会跟踪其后续创建、修改和删除。目录前缀或 Glob 不会展开被忽略的依赖／构建目录。
-- **轮次上限**：单个任务最多 3 轮实现（`max_rounds <= 3`），禁止通过新建同名任务绕过轮次限制；只读复审格式异常时仅在同一只读会话内纠正一次。
+- **Strict 轮次上限**：单个 Ticket最多 3 轮实现（`max_rounds <= 3`），禁止通过新建同名任务绕过轮次限制；只读复审格式异常时仅在同一只读会话内纠正一次。
 
 ---
 
@@ -118,7 +121,7 @@ agy plugin list
 python -B -m unittest discover -s tests -v
 ```
 
-GitHub Actions 在 Ubuntu、Windows 与 Python 3.10、3.12 的四种组合上运行同一套离线测试，覆盖协议、任务恢复、进程清理和安装行为。测试使用 Codex / AGY 替身，不需要模型账号或密钥；真实模型与宿主的交互通过下面的实机冒烟测试验证。
+GitHub Actions 在推送至 `main`、针对 `main` 的 Pull Request 或手动触发时，在 Ubuntu、Windows 与 Python 3.10、3.12 的四种组合上运行同一套离线测试，覆盖协议、任务恢复、进程清理和安装行为。测试使用 Codex / AGY 替身，不需要模型账号或密钥；真实模型与宿主的交互通过下面的实机冒烟测试验证。
 
 ### 实机冒烟测试（可选）
 
@@ -142,7 +145,7 @@ python ~/.gemini/config/plugins/agy-codex/skills/agy-codex/scripts/smoke.py veri
 
 ```text
 agy-codex/
-├── plugin.json                        # Antigravity 原生插件清单 (v0.3.0)
+├── plugin.json                        # Antigravity 原生插件清单 （版本以 `plugin.json` 为准）
 ├── install.py                         # 跨平台安装 / 备份 / 卸载器
 ├── LICENSE                            # MIT License
 ├── agents/
@@ -163,42 +166,17 @@ agy-codex/
 - 本项目基于 **MIT License** 开源，详见 [LICENSE](./LICENSE)。
 - 规划、任务切片、TDD、代码审查与交接方法论部分改编自 [mattpocock/skills](https://github.com/mattpocock/skills)（MIT License，原许可声明保存在 [mattpocock-license.txt](./skills/agy-codex/references/mattpocock-license.txt)）。
 
-## Codex Worker model configuration
+## Codex 模型、路由与运行控制
 
-Optional plugin-only JSON configuration (Python 3.10+, no dependencies):
+### 模型配置
 
-- Global: `~/.gemini/config/agy-codex/config.json` (outside the installed plugin).
-- Per worktree: `<git-dir>/superagent/config.json` (overrides global fields).
-- Optional `AGY_CODEX_CONFIG` environment variable selects the global file.
+插件独立 JSON 配置，不修改原生 Codex 全局配置：
 
-Example (replace with model ID and effort supported by your Codex installation):
+- 全局：`~/.gemini/config/agy-codex/config.json`（位于插件安装目录之外）。
+- Git 工作树级：`<git-dir>/superagent/config.json`（覆盖全局对应字段）。
+- 可选环境变量 `AGY_CODEX_CONFIG` 指定全局配置文件。
 
-```json
-{"codex": {"model": "gpt-6-luna", "reasoning_effort": "high"}}
-```
-
-You can also tell AGY to use a specific Codex model/effort for a task or upgrade
-it on continue. Explicit workflow settings override task, plan and plugin defaults.
-Defaults are captured when a Ticket is created; a later explicit continue override
-is retained for the current Ticket's subsequent Worker calls, never inherited by
-later plan steps. Missing settings are left to
-Codex. The plugin passes `-m` and `-c model_reasoning_effort=...` to both exec and
-exec resume, and records the requested values in each invocation. It does not
-edit Codex configuration or change CODEX_HOME, and does not claim to verify the
-actual served model or isolate account usage limits.
-
-The App Server adapter below adds native protocol discovery and execution. Its integrated host behavior must still be tested on the target computer.
-
-## App Server backend (v0.2.0)
-
-The existing JSON configuration may specify `"backend": "auto"` (default for
-native CLI: App Server first; exec only on pre-thread initialization failure),
-`"app-server"` (no fallback) or `"exec"` (compatibility mode).
-A model/effort override is still local to the Ticket. The optional
-`codex.model_provider` explicitly selects a native Codex provider and is pinned
-on subsequent calls once known. A provider ID is not a service identity proof.
-
-Example plugin-only configuration:
+示例（模型 ID、provider 和 effort 需以本机实际支持项为准）：
 
 ```json
 {
@@ -218,57 +196,51 @@ Example plugin-only configuration:
 }
 ```
 
-Use exact IDs supported by your own CLI. Router reads `user_cli.py --repo REPO
-models --json` once when choosing a tier. This invokes only discovery RPCs, not
-model inference, and reports catalog capabilities and available rate windows.
-A catalog is not proof of entitlement or actual cost. Gemini chooses among
-configured tiers; no guessed cost or hard-coded automatic upgrades.
-`economy` and `quality` select their named default tiers unless overridden;
-`manual` uses explicit settings/native defaults. `allow_upgrade` is a Router
-policy preference. Explicit workflow `tier` maps to a configured tier, then
-explicit `codex` fields win. No native Codex settings are edited.
+也可在 `codex` 中配置 `model` 和 `reasoning_effort`，或在轻量 CLI 上显式指定 `--model`、`--effort`、`--provider`、`--tier`。模型目录与配额通过 `models --json` 获取，支持 TTL 缓存和 `--refresh`，不发起模型推理；目录不是实际服务身份、权益或成本证明。返回的 `cli_args` 可辅助选路。
 
-Both backends retain the existing validation and review pipeline. App Server is
-an owned per-round stdio child, never a daemon. A durable submission marker is
-written before turn/start. An ambiguous Turn is reconciled via native Thread
-history before another call; a missing Turn ID or unconfirmed outcome requires
-inspection rather than a duplicate execution. Raw RPC notifications are stored
-locally; only selected discovery fields are retained. Test with CLI 0.171.0 or
-a compatible v2 schema before adopting another version.
+后端可选 `auto`（App Server 优先，仅在建立 Thread 之前的初始化失败时回退）、`app-server`（不回退）或 `exec`（兼容模式）。App Server 为按轮次管理的 stdio 子进程，不是常驻服务。Strict Ticket 的显式模型覆盖仅保留在该 Ticket 后续 Worker 调用，不传递给后续 Plan 步骤。
 
-## Live control (App Server only)
+### 轻量 CLI
 
-While a running workflow owns an active Turn, the main AGY conversation may
-submit a clarification independently through the existing command tool:
+以下命令在插件源码目录执行；安装后使用对应插件脚本路径。将 `/path/to/workspace` 替换为目标目录。
 
-```text
-PYTHON SKILL_DIR/scripts/user_cli.py --repo REPO inbox queue "Preserve the existing input format."
-PYTHON SKILL_DIR/scripts/user_cli.py --repo REPO inbox steer "Prioritize the compatibility fix."
-PYTHON SKILL_DIR/scripts/user_cli.py --repo REPO inbox interrupt
-PYTHON SKILL_DIR/scripts/user_cli.py --repo REPO inbox status --json
+```bash
+python skills/agy-codex/scripts/user_cli.py run --cwd /path/to/workspace --prompt "修复配置导入失败" --json
+python skills/agy-codex/scripts/user_cli.py run --cwd /path/to/workspace --resume last --prompt "继续剩余项" --json
+python skills/agy-codex/scripts/user_cli.py status --cwd /path/to/workspace --json
+python skills/agy-codex/scripts/user_cli.py models --cwd /path/to/workspace --json
+python skills/agy-codex/scripts/user_cli.py doctor --cwd /path/to/workspace --json
 ```
 
-Use queue for ordinary in-scope clarification, steer for immediate correction,
-interrupt to pause execution. No workflow or worktree lock is acquired by
-these producers. Each Turn has a unique Maildir publication window: once sealed,
-late publication fails explicitly rather than targeting the next task. An
-accepted RPC is not proof of implementation. On completion all accepted
-clarifications and deferred/unknown delivery records are included in the
-review evidence. The main Router should disclose unfulfilled messages.
+### v0.3.1：配额、超时与交接
 
-A precise stale-steer error (code -32600 with "no active turn to steer") is
-queued for a supplement Turn. Other RPC errors are not silently replayed.
-At most two extra queued Turns are allowed per Ticket, independent of the
-existing three implementation/review rounds; each supplement is on the same
-Thread before independent validation. A bounded batch holds at most 32 messages.
-Messages beyond the budget remain recorded as deferred, not completed.
-A genuine scope/acceptance/test change needs interrupt and a new scoped contract,
-not a steer/queue instruction. An interrupt preserves changes and pauses the
-workflow even if it races completion. Resume uses the original Ticket.
+| effort / tier | 未指定 `--timeout` 时的默认预算 |
+| --- | ---: |
+| low | 900 s |
+| medium | 1200 s |
+| high / standard | 1800 s |
+| xhigh / heavy | 2400 s |
 
-Delivery is explicitly tracked as queued, delivery_unknown, rpc_accepted,
-turn_completed, turn_interrupted, turn_failed, rejected or deferred. Unknown
-delivery after a crash is not auto-resubmitted. Status exposes the saved
-Session, contract summary, last decisions, progress and truncated message text.
-For detailed messages inspect the Ticket's inbox evidence. Full live validation
-of parallel Antigravity command invocation remains a local host test.
+运行到预算的 85% 时，App Server 路径尝试发送收尾 steer；活动命令或测试可获得有限宽限。超时后保留部分进展并尝试自动对账，不把未确认的 Turn 当作已成功。若仍为 `unknown` 且 `turn_pending: true`，先使用 `status --reconcile`，不要盲目重放。
+
+重任务前检查 `models --json` 的 `quota_status`；缓存配额达到 90% 时可能出现 `quota_warning`。遇到 429 或原 Thread 无法继续时，用 `--handoff-from RUN_ID` 或 `--handoff-from last` 启动新 Thread，携带已有摘要、文件和 Git 状态等交接信息。它不是原生 `--resume`，也不迁移完整历史上下文。
+
+```bash
+python skills/agy-codex/scripts/user_cli.py status --cwd /path/to/workspace --reconcile --json
+python skills/agy-codex/scripts/user_cli.py run --cwd /path/to/workspace --handoff-from last --model YOUR_MODEL_ID --effort high --prompt "继续剩余事项" --json
+```
+
+Windows 的 workspace-write 运行使用工作区之外的隔离 TEMP/TMP，退出后由宿主清理。
+
+### 运行期调控（App Server）
+
+```bash
+python skills/agy-codex/scripts/user_cli.py inbox --cwd /path/to/workspace queue "保留已有输入格式"
+python skills/agy-codex/scripts/user_cli.py inbox --cwd /path/to/workspace steer "优先修复兼容问题"
+python skills/agy-codex/scripts/user_cli.py inbox --cwd /path/to/workspace interrupt
+python skills/agy-codex/scripts/user_cli.py inbox --cwd /path/to/workspace status --json
+```
+
+`queue` 用于普通范围内补充，`steer` 用于立即纠偏，`interrupt` 用于中断。Maildir 投递窗口属于当前 Turn，关闭后拒绝迟到消息；RPC 接收不等于已实现。未知投递状态不自动重发。Strict 模式如果涉及任务范围或验收契约变更，应中断后重新确认契约，不通过 steer 绕过范围控制。
+
+详细的代理路由、复审边界、宿主异步执行和恢复规则见 [SKILL.md](skills/agy-codex/SKILL.md) 及其 references。离线测试不能代替目标机器上的 Antigravity/Codex 实机冒烟。

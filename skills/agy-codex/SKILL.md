@@ -18,7 +18,7 @@ Resolve `SKILL_DIR` from this `SKILL.md` location and use a verified Python 3.10
 | Simple code edit, clear fix, routine document task | One goal-oriented `user_cli.py run` with a sufficient model/effort tier; verify proportionately. |
 | Bug or performance investigation | Delegate directly to Codex with symptoms/logs/repro facts—do not lock in unverified root-cause guesses. |
 | Large refactor or continuous multi-step work | Share overall goal and priorities; reuse the same native Thread (`--resume`) across dependent steps without forcing multiple Tickets. |
-| Technical research, engineering calculations, large doc suites | Lead with the best-fit model and existing domain Skills/tools (HWB, Office, MCP); extract reusable structured facts once (in project cache or temp dir, not polluting deliverables) and verify locally on demand. |
+| Technical research, engineering calculations, large doc suites | Lead with the best-fit model and existing domain Skills, project-specific tools, and MCP; extract reusable structured facts once (in project cache or temp dir, not polluting deliverables) and verify locally on demand. |
 | High-assurance contract, explicit audit, or active Strict Ticket/Plan | Read `references/host.md` / `references/planning.md` and run Strict `/run-workflow` (`scripts/agy_workflow.py`), or run an isolated fresh `--read-only` review. |
 
 ## 2. Goal-Oriented Delegation, Context Reuse & Worker Principles
@@ -90,7 +90,7 @@ Both `--cwd` and `--repo` are accepted across all commands (Git and non-Git work
   - High-stakes independent audits or hard root-cause investigations → `heavy`
   - If a low tier hits a false blocker or clear capability shortfall, push back on the **same Thread** (`--resume`) and upgrade the tier instead of retrying blindly.
   - **Check quota before heavy runs**: Inspect `user_cli.py models --json` (`quota_status` + per-model `cli_args`) before launching long multi-phase runs, and heed pre-flight `quota_warning` (`>= 90%`). If a Thread hits 429 on compaction/resume, switch immediately with `--handoff-from <RUN_ID|last>` onto an alternative model/route rather than stalling on the exhausted provider. Never edit Codex global config.
-- Reuse project `AGENTS.md`, domain Skills (HWB, Office, etc.), and MCP tools. When a task specifically depends on Office libraries (`python-docx`, `openpyxl`, etc.), probe once upfront rather than building a global startup gate or letting Codex hand-roll fragile OOXML.
+- Reuse project `AGENTS.md`, domain Skills and project-specific tools, and MCP tools. When a task specifically depends on Office libraries (`python-docx`, `openpyxl`, etc.), probe once upfront rather than building a global startup gate or letting Codex hand-roll fragile OOXML.
 - Office COM restrictions (such as `0x80080005`) have been observed under Windows sandboxes; if actually encountered, do not blindly retry COM loops or auto-escalate permissions. Separate artifact defects, validation failures, and validation environment limits.
 - `status: "completed"` means the Codex Turn ended, not that the user's objective or checks passed. Verify proportionately, continue autonomously if authorized work remains, and report measured Codex usage separately from unavailable AGY usage.
 
