@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import redirect_stdout
+import io
 import json
 import os
 from pathlib import Path
@@ -32,6 +34,11 @@ class Slice2SlimmingTests(unittest.TestCase):
         self.f = test_protocol.ProtocolTests("test_pass_has_independent_tests_diff_and_persistent_session")
         self.f.setUp()
         self.addCleanup(self.f.doCleanups)
+        self.codex_home = Path(self.f.temp.name) / "codex-home"
+        self.codex_home.mkdir()
+        env_patch = mock.patch.dict(os.environ, {"CODEX_HOME": str(self.codex_home)})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
 
     def test_fast_preflight_skips_full_doctor_unless_requested(self):
         self.f.create()
@@ -164,8 +171,11 @@ class Slice2SlimmingTests(unittest.TestCase):
             round_number=1,
         )
         inbox_mod.open_window(target, state)
-        rc = user_cli.main(["inbox", "steer", "--cwd", str(ws.root_path), "--message", "Add tag", "--json"])
-        self.assertEqual(rc, 0)
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            rc = user_cli.main(["inbox", "steer", "--cwd", str(ws.root_path), "--message", "Add tag", "--json"])
+        self.assertEqual(rc, 0, stdout.getvalue())
+        self.assertIsInstance(json.loads(stdout.getvalue()), dict)
         hist = inbox_mod.history(target)
         self.assertEqual(len(hist), 1)
         self.assertEqual(hist[0]["text"], "Add tag")
@@ -216,7 +226,7 @@ class Slice2SlimmingTests(unittest.TestCase):
                     raise err
                 return orig_replace(src, dst)
 
-            with mock.patch.object(inst.os, "name", "nt"), \
+            with mock.patch.object(inst, "_is_windows", return_value=True), \
                  mock.patch.object(inst.os, "replace", side_effect=deny_top_rename):
                 res = inst.install(home=home)
             self.assertTrue(res["changed"])
