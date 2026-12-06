@@ -276,7 +276,8 @@ class InstallerTests(unittest.TestCase):
         stage_calls = [call for call in mkdir.call_args_list if Path(call.args[0]).name.startswith("stage-")]
         self.assertTrue(result["changed"])
         self.assertEqual(len(stage_calls), 1)
-        self.assertEqual(stage_calls[0].args[1:], (0o777,))
+        self.assertEqual(stage_calls[0].args[1:], ())
+        self.assertNotIn("mode", stage_calls[0].kwargs)
 
     def test_existing_unowned_plugin_is_preserved(self):
         target = self.home/".gemini/config/plugins/agy-codex"

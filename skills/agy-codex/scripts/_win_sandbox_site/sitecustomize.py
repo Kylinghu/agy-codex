@@ -12,17 +12,18 @@ def _resolved(path):
 def _mkdir_with_inherited_acl(original, temp):
     root = _resolved(temp)
 
-    def mkdir(path, mode=0o777, *, dir_fd=None):
-        if mode == 0o700 and dir_fd is None:
-            try:
-                target = _resolved(path)
-                if target != root and os.path.commonpath((root, target)) == root:
-                    mode = 0o777
-            except (OSError, TypeError, ValueError):
-                pass  # Let native mkdir handle unresolvable or invalid paths.
-        return original(path, mode, dir_fd=dir_fd)
+    class Mkdir:
+        def __call__(self, path, mode=0o777, *, dir_fd=None):
+            if mode == 0o700 and dir_fd is None:
+                try:
+                    target = _resolved(path)
+                    if target != root and os.path.commonpath((root, target)) == root:
+                        mode = 0o777
+                except (OSError, TypeError, ValueError):
+                    pass  # Let native mkdir handle unresolvable or invalid paths.
+            return original(path, mode, dir_fd=dir_fd)
 
-    return mkdir
+    return Mkdir()
 
 
 def _chain_sitecustomize():

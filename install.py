@@ -123,7 +123,7 @@ def install(*, home=None, project=None, uninstall=False):
     # Staging and backups are outside plugins/, so AGY cannot discover a second copy.
     backup_root.mkdir(parents=True, exist_ok=True)
     stage = backup_root / f"stage-{uuid.uuid4().hex}"
-    stage.mkdir(parents=True)
+    os.mkdir(stage)
     backup = None
     try:
         for name in PAYLOAD:

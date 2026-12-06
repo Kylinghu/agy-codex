@@ -315,6 +315,20 @@ class TempAclShimTests(unittest.TestCase):
             mock.call(inside, 0o700, dir_fd=7),
         ])
 
+    def test_mkdir_callable_does_not_bind_as_class_method(self):
+        spec = spec_from_file_location("agy_test_site", self.shim_dir / "sitecustomize.py")
+        shim = module_from_spec(spec)
+        spec.loader.exec_module(shim)
+        original = mock.Mock()
+        root = Path.cwd() / "isolated-temp"
+        mkdir = shim._mkdir_with_inherited_acl(original, root)
+        class Accessor:
+            pass
+        Accessor.mkdir = mkdir
+        target = root / "child"
+        Accessor().mkdir(target, 0o700)
+        original.assert_called_once_with(target, 0o777, dir_fd=None)
+
     def test_chain_load_executes_downstream_sitecustomize_with_its_own_identity(self):
         with TemporaryDirectory() as directory:
             downstream = Path(directory) / "sitecustomize.py"
@@ -348,8 +362,13 @@ class TempAclShimTests(unittest.TestCase):
             self.assertEqual(env["AGY_CODEX_SANDBOX_TEMP"], str(temp))
             self.assertEqual(shim.read_bytes(), (self.shim_dir / "sitecustomize.py").read_bytes())
             probe = subprocess.run(
-                [sys.executable, "-B", "-c", "import os, sitecustomize; "
-                 "assert os.mkdir.__module__ == 'sitecustomize'; print(sitecustomize.__file__)"],
+                [sys.executable, "-B", "-c", "import os, sitecustomize; from pathlib import Path; "
+                 "assert os.mkdir.__module__ == 'sitecustomize'; "
+                 "root = Path(os.environ['AGY_CODEX_SANDBOX_TEMP']); "
+                 "(root / 'path-child').mkdir(mode=0o700); "
+                 "Accessor = type('Accessor', (), {'mkdir': os.mkdir}); "
+                 "Accessor().mkdir(root / 'accessor-child', 0o777); "
+                 "print(sitecustomize.__file__)"],
                 cwd=state, env=child_env, capture_output=True, text=True, check=True,
             )
             self.assertEqual(Path(probe.stdout.strip()), shim)
