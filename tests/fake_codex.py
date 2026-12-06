@@ -18,6 +18,8 @@ def emit(event):
 
 
 def main():
+    sys.stdin.reconfigure(encoding="utf-8")
+    sys.stdout.reconfigure(encoding="utf-8")
     argv = sys.argv[1:]
     if len(argv) < 5 or argv[:3] != ["-a", "never", "-s"] or argv[3] not in ("workspace-write", "read-only", "danger-full-access") or argv[4] != "exec":
         print("Unexpected CLI contract: " + repr(argv), file=sys.stderr)
@@ -44,7 +46,7 @@ def main():
     if tail and tail[0] == "--output-schema":
         if len(tail) < 2:
             return 64
-        schema = json.loads(Path(tail[1]).read_text())
+        schema = json.loads(Path(tail[1]).read_text(encoding="utf-8"))
         if schema["properties"]["outcome"]["enum"] != ["done", "decision_required", "blocked"]:
             return 64
         has_schema = True

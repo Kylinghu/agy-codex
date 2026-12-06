@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import codecs
 import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
 import stat
-import tempfile
+import sys
 import uuid
 
 SOURCE = Path(__file__).resolve().parent
@@ -121,7 +122,8 @@ def install(*, home=None, project=None, uninstall=False):
         raise ValueError("Keep install.py beside the supplied native plugin files.")
     # Staging and backups are outside plugins/, so AGY cannot discover a second copy.
     backup_root.mkdir(parents=True, exist_ok=True)
-    stage = Path(tempfile.mkdtemp(prefix="stage-", dir=backup_root))
+    stage = backup_root / f"stage-{uuid.uuid4().hex}"
+    stage.mkdir(parents=True)
     backup = None
     try:
         for name in PAYLOAD:
@@ -170,7 +172,18 @@ def install(*, home=None, project=None, uninstall=False):
             shutil.rmtree(stage)
 
 
+def _json_ascii():
+    return codecs.lookup(sys.stdout.encoding or "ascii").name != "utf-8"
+
+
+def _configure_output():
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="backslashreplace")
+
+
 def main(argv=None):
+    _configure_output()
     parser = argparse.ArgumentParser(description=__doc__)
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--global", dest="global_install", action="store_true", help="Default: install for AGY Desktop")
@@ -184,13 +197,13 @@ def main(argv=None):
         print("操作未完成：" + str(exc))
         return 2
     if args.json:
-        print(json.dumps(result, ensure_ascii=False, indent=2))
+        print(json.dumps(result, ensure_ascii=_json_ascii(), indent=2))
     else:
         print("AGY Codex 已移出插件目录，任务记录保留。" if args.uninstall else
               "AGY Codex 已安装。" if result["changed"] else "AGY Codex 已是当前版本。")
         print("插件位置：" + result["plugin"])
         if not args.uninstall:
-            print("在 Antigravity 的 Customizations → Installed 查看 AGY Codex，然后选择 agy-codex 主 Agent 和 Gemini 模型。")
+            print("在 Antigravity 的 Customizations → Installed 查看 AGY Codex，然后选择 agy-codex 主 Agent 和 当前宿主模型。")
         if result["backup"]:
             print("原文件完整保留在：" + result["backup"])
     return 0
