@@ -25,7 +25,14 @@ def load(root):
         if "routing" in value:
             if not isinstance(value["routing"], dict):
                 raise WorkflowError("routing must be an object.")
-            result["routing"].update(value["routing"])
+            routing = value["routing"]
+            if "tiers" in routing and isinstance(routing["tiers"], dict):
+                tiers = dict(result["routing"].get("tiers", {}))
+                tiers.update(routing["tiers"])
+                result["routing"].update({k: v for k, v in routing.items() if k != "tiers"})
+                result["routing"]["tiers"] = tiers
+            else:
+                result["routing"].update(routing)
         if "reviewer" in value:
             if not isinstance(value["reviewer"], dict):
                 raise WorkflowError("reviewer must be an object.")

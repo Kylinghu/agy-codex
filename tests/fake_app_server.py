@@ -3,10 +3,13 @@ import json
 import os
 from pathlib import Path
 import sys
+import time
 import uuid
 
 
 def main():
+    sys.stdin.reconfigure(encoding="utf-8")
+    sys.stdout.reconfigure(encoding="utf-8")
     if sys.argv[1:2] != ["app-server"]:
         from fake_codex import main as exec_main
         return exec_main()
@@ -19,6 +22,7 @@ def main():
     state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
     ledger = root/"fake-app-calls.jsonl"
     pending = None
+    pending_start = None
     loaded = False
     active = None
     def emit(value):
@@ -47,7 +51,16 @@ def main():
         report = {"outcome": "done", "summary": "Fixture implementation",
                   "changes": ["value.py"], "checks": [], "issue": None}
         (Path.cwd()/"value.py").write_text("VALUE = " + str(len(state["turns"])+1) + "\n", encoding="utf-8")
-        turn = {"id": tid, "status": "completed", "error": None, "items": [
+        for name, value in mode.get("script_edits", {}).items():
+            path = Path.cwd() / name
+            if value is None:
+                path.unlink()
+            else:
+                path.write_text(value, encoding="utf-8", newline="\n")
+        failure = mode.get("terminal_error")
+        if mode.get("fail_on_turn") is not None and len(state["turns"]) + 1 != mode["fail_on_turn"]:
+            failure = None
+        turn = {"id": tid, "status": "failed" if failure else "completed", "error": failure, "items": [
             {"type": "agentMessage", "phase": "final_answer", "text": json.dumps(report)}]}
         state["turns"].insert(0, turn)
         save()
@@ -57,14 +70,18 @@ def main():
             error(rid, -32603, "ambiguous submission")
             return
         response(rid, {"turn": {"id": tid, "status": "inProgress"}})
+        if failure and mode.get("failure_delta"):
+            notify("item/agentMessage/delta", threadId=state["id"], turnId=tid, delta=mode["failure_delta"])
         notify("item/completed", threadId=state["id"], turnId=tid, item={
-            "type": "fileChange", "changes": [{"path": "value.py", "kind": "update"}]})
+            "type": "fileChange", "changes": [{"path": str(Path.cwd() / "value.py")
+                                              if mode.get("absolute_event_path") else "value.py", "kind": "update"}]})
         notify("turn/completed", threadId=state["id"], turn=turn)
     def report_usage(tid):
         total = {"inputTokens": 100 + 12*len(state["turns"]), "cachedInputTokens": 20+2*len(state["turns"]), "outputTokens": 50+8*len(state["turns"])}
         for _ in range(2):
             notify("thread/tokenUsage/updated", threadId=state["id"], turnId=tid,
-                   tokenUsage={"total": total, "last": {"inputTokens": 12, "cachedInputTokens": 2, "outputTokens": 8}})
+                   tokenUsage={"total": total, "last": {"inputTokens": 12, "cachedInputTokens": 2, "outputTokens": 8},
+                               "modelContextWindow": mode.get("context_window", 1000)})
     def finish_active(status="completed"):
         nonlocal active
         tid = active
@@ -108,10 +125,10 @@ def main():
             response(rid, {"data": [{"id": name, "model": name,
                                     "supportedReasoningEfforts": [{"reasoningEffort": "low"},
                                                                  {"reasoningEffort": "high"}]}
-                                   for name in ("fixture-model", "fixture-upgrade")], "nextCursor": None})
+                                   for name in mode.get("models", ("fixture-model", "fixture-upgrade"))], "nextCursor": None})
         elif method == "account/rateLimits/read":
             response(rid, {"ordinaryUsageAllowed": True, "rateLimits": {
-                "primary": {"usedPercent": 4, "windowDurationMins": 300},
+                "primary": {"usedPercent": mode.get("primary_used", 4), "windowDurationMins": 300},
                 "secondary": {"usedPercent": 29, "windowDurationMins": 10080}, "planType": "plus"}})
         elif method in ("thread/start", "thread/resume"):
             if method == "thread/start":
@@ -121,7 +138,7 @@ def main():
                 error(rid, -32600, "bad thread")
                 continue
             loaded = True
-            response(rid, {"thread": thread(), "model": params.get("model", "fixture-model"),
+            response(rid, {"thread": thread(), "model": params.get("model", mode.get("default_model", "fixture-model")),
                             "modelProvider": mode.get("provider", "openai"), "reasoningEffort": "low"})
         elif method == "thread/read":
             if params.get("threadId") != state.get("id"):
@@ -144,6 +161,8 @@ def main():
         elif method == "turn/start":
             if params.get("threadId") != state.get("id"):
                 return 64
+            if mode.get("silent_start"):
+                continue
             if mode.get("replay_previous_usage") and state["turns"]:
                 # CLI 0.171.0 may replay the previous Turn's last usage
                 # after turn/start arrives but before turn/started or its reply.
@@ -158,7 +177,25 @@ def main():
             if mode.get("hold") and (not state["turns"] or mode.get("hold_all")):
                 active = str(uuid.uuid4())
                 notify("turn/started", threadId=state["id"], turn={"id": active, "status": "inProgress"})
-                response(rid, {"turn": {"id": active, "status": "inProgress"}})
+                if mode.get("hold_start_reply"):
+                    pending_start = rid
+                else:
+                    response(rid, {"turn": {"id": active, "status": "inProgress"}})
+                ids = {"threadId": state["id"], "turnId": active}
+                if mode.get("silent_noise"):
+                    notify("item/agentMessage/delta", **ids, delta="")
+                    notify("item/completed", **ids, item={"type": "userMessage"})
+                    notify("thread/tokenUsage/updated", **ids, tokenUsage={})
+                activity = mode.get("held_activity")
+                if activity == "reasoning":
+                    notify("item/reasoning/summaryTextDelta", **ids, delta="Planning the changes")
+                elif activity == "command":
+                    notify("item/started", **ids, item={"type": "commandExecution", "command": "long test"})
+                elif activity == "usage":
+                    report_usage(active)
+                if mode.get("finish_after"):
+                    time.sleep(mode["finish_after"])
+                    finish_active()
             elif mode.get("approval"):
                 pending = (rid, params)
                 emit({"id": "server-approval", "method": "item/commandExecution/requestApproval",
@@ -179,7 +216,12 @@ def main():
                 finish_active()
         elif method == "turn/interrupt":
             if active and params.get("turnId") == active:
-                if mode.get("stale_interrupt"):
+                if pending_start is not None:
+                    response(pending_start, {"turn": {"id": active, "status": "inProgress"}})
+                    pending_start = None
+                if mode.get("unconfirmed_interrupt"):
+                    response(rid, {})
+                elif mode.get("stale_interrupt"):
                     error(rid, -32600, "no active turn")
                     finish_active()
                 elif mode.get("other_interrupt_error"):

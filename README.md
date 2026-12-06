@@ -1,6 +1,6 @@
 # AGY Codex
 
-**面向 Google Antigravity 的统一双模型 Agent：Gemini 负责意图理解与任务推进，OpenAI Codex CLI 承担自主工程实施。**
+**面向 Google Antigravity 的统一双模型 Agent：宿主 Agent 负责意图理解与任务推进，OpenAI Codex CLI 承担自主工程实施。**
 
 AGY Codex 是一个 **Antigravity 原生插件 + 可选主 Agent**：
 - **默认轻量原生路径**：通过共享 Runtime (`user_cli.py`) 直接驱动 Codex App Server / CLI，支持 **Git 与非 Git 工作区**、原生 Thread 增量续跑（`--resume`）、运行期 `steer`/`queue`/`interrupt` 实时调控与 0 额外模型调用的离线状态查询。
@@ -9,11 +9,11 @@ AGY Codex 是一个 **Antigravity 原生插件 + 可选主 Agent**：
 
 ---
 
-当前版本：**v0.3.1**。版本变更见 [CHANGELOG.md](CHANGELOG.md)。
+当前版本：**v0.3.3**。版本变更见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 核心特性
 
-- **意图中介与自主推进**：Gemini 作为唯一用户沟通入口，将模糊需求/体验反馈转化为工程目标，自主消化常规决策与伪阻塞纠偏，避免反复催促“继续”。
+- **意图中介与自主推进**：宿主 Agent 作为用户沟通入口，将模糊需求/体验反馈转化为工程目标，自主消化常规决策与伪阻塞纠偏，避免反复催促“继续”。
 - **认知独立与双向纠偏**：共享事实而非偏见；Codex 独立核验源码与测试并主动纠正不严谨假设；独立只读审查默认隔离 Worker 自述（仅按需读取文件路径），避免锚定效应。
 - **Git 与非 Git 通用运行时**：普通工程目录、中文路径、文档/资料目录均可直接使用；所有运行状态与证据保存在 `~/.gemini/config/agy-codex/workspaces/`（或 Git 仓库 `<git-dir>/superagent/`），绝不污染用户交付目录。
 - **原生 Thread 上下文复用**：连续关联任务通过 `--resume last / RUN_ID / THREAD_ID` 复用同一 Codex Thread，避免重复探索与反复解析原始资料；内置 `models` 目录 TTL 缓存（`--refresh` 强制刷新）。
@@ -27,7 +27,7 @@ AGY Codex 是一个 **Antigravity 原生插件 + 可选主 Agent**：
 用户 (自然语言 · 目标 · 体验反馈)
   │
   ▼
-AGY 主 Agent (agents/agy-codex.md · Gemini)
+AGY 主 Agent (agents/agy-codex.md · 当前宿主模型)
   │  意图中介 · 选档路由 · 双向纠偏 · 自主续跑 · 综合交付
   ├─► 默认轻量路径 (user_cli.py: run / status / inbox / models / doctor)
   │     └─► 共享 Runtime (runtime.py) ── Git & 非 Git · 写租约互斥 · 原生 Thread 续跑 · 实时 Inbox
@@ -78,12 +78,12 @@ agy plugin list
 ### 在 Antigravity 中启用
 
 1. 打开 **Customizations → Installed**，确认 **AGY Codex** 已启用。
-2. 在模型选择器中选择 **Gemini**，打开你的工作区。
+2. 在模型选择器中选择宿主模型，打开你的工作区。
 3. 根据使用场景选择以下任一种方式启动：
 
 - **方式 A：专用协同会话（切换为 `agy-codex` 主 Agent）**
   - 在输入框下方的 **Agents** 菜单中将主 Agent 从默认的 `Main Agent` 切换为 **`agy-codex`**。
-  - 适合整段项目开发：整个会话全程遵循“Gemini 沟通复审 + Codex 唯一写入”的规范，无需每次手动触发；需要切回通用对话时，在 **Agents** 菜单点回 `Main Agent` 即可。
+  - 适合整段项目开发：整个会话全程遵循“宿主沟通复审 + Codex 唯一写入”的规范，无需每次手动触发；需要切回通用对话时，在 **Agents** 菜单点回 `Main Agent` 即可。
 - **方式 B：留在默认 `Main Agent`，按需调用 `/agy-codex`**
   - 如果不想来回切换主 Agent，可以一直停留在默认的 **`Main Agent`**，仅在需要把某个具体任务交给 Codex 实施时，在输入框中输入 **`/agy-codex <你的任务>`**。
   - 插件刻意不附带全局接管规则（`always_on`），避免你在普通问答或轻量对话中也被强制走 Codex 流程。
@@ -94,7 +94,7 @@ agy plugin list
 
 | 你对 AGY Codex 说 | 内部行为 |
 | :--- | :--- |
-| “修复配置导入失败，兼容已有格式。” | 默认轻量执行：Codex 实施，Gemini 按风险与任务规模验证。 |
+| “修复配置导入失败，兼容已有格式。” | 默认轻量执行：Codex 实施，宿主按风险与任务规模验证。 |
 | “按 PLAN.md 的 T-01 到 T-05 顺序完成。” | 冻结计划内任务合同与依赖顺序，在同一次工作流中逐项实施、复审，通过后自动进入下一项。 |
 | “继续。” | 轻量任务优先复用原 Thread；若已有 Strict Ticket/Plan，则按原契约恢复。 |
 | “进度怎样？” | 只读读取本地任务状态与 `progress.json`，不启动新实现或复审。 |
@@ -189,7 +189,7 @@ agy-codex/
     "allow_upgrade": true,
     "tiers": {
       "economy": {"model": "gpt-6-luna", "reasoning_effort": "low"},
-      "standard": {"model": "gpt-6-luna", "reasoning_effort": "high"},
+      "standard": {"model": "gpt-6.1-terra", "reasoning_effort": "medium"},
       "heavy": {"model": "gpt-6.2-sol", "reasoning_effort": "xhigh"}
     }
   }
@@ -212,7 +212,7 @@ python skills/agy-codex/scripts/user_cli.py models --cwd /path/to/workspace --js
 python skills/agy-codex/scripts/user_cli.py doctor --cwd /path/to/workspace --json
 ```
 
-### v0.3.1：配额、超时与交接
+### 配额、超时与交接
 
 | effort / tier | 未指定 `--timeout` 时的默认预算 |
 | --- | ---: |
@@ -223,7 +223,7 @@ python skills/agy-codex/scripts/user_cli.py doctor --cwd /path/to/workspace --js
 
 运行到预算的 85% 时，App Server 路径尝试发送收尾 steer；活动命令或测试可获得有限宽限。超时后保留部分进展并尝试自动对账，不把未确认的 Turn 当作已成功。若仍为 `unknown` 且 `turn_pending: true`，先使用 `status --reconcile`，不要盲目重放。
 
-重任务前检查 `models --json` 的 `quota_status`；缓存配额达到 90% 时可能出现 `quota_warning`。遇到 429 或原 Thread 无法继续时，用 `--handoff-from RUN_ID` 或 `--handoff-from last` 启动新 Thread，携带已有摘要、文件和 Git 状态等交接信息。它不是原生 `--resume`，也不迁移完整历史上下文。
+重任务前检查 `models --json` 的 `quota_status`；缓存配额达到 85% 时可能出现 `quota_warning`。遇到 429 或原 Thread 无法继续时，用 `--handoff-from RUN_ID` 或 `--handoff-from last` 启动新 Thread，携带已有摘要、文件和 Git 状态等交接信息。它不是原生 `--resume`，也不迁移完整历史上下文。
 
 ```bash
 python skills/agy-codex/scripts/user_cli.py status --cwd /path/to/workspace --reconcile --json
@@ -231,6 +231,14 @@ python skills/agy-codex/scripts/user_cli.py run --cwd /path/to/workspace --hando
 ```
 
 Windows 的 workspace-write 运行使用工作区之外的隔离 TEMP/TMP，退出后由宿主清理。
+
+- `run --first-activity-timeout 180` 在 Turn 启动后等待首次模型或工具活动。静默停滞返回 `failure_reason: "provider_stalled"`，设为 `0` 可关闭。
+- `run --ro-dir DIR` 可多次指定工作区外的只读参考目录，沿用 OS/NTFS 读取权限和现有沙盒写入边界。
+- `models --json` 用 `route_scope` 区分账户与外部路由，账户配额用到 85% 时建议切换外部路由或拆分任务。
+- Git 工作区的 `Changed files` 合并文件事件和运行前后 Git 状态，涵盖 shell 和 Python 脚本改动。
+
+
+Windows 按显式 `--codex`、环境变量、PATH、Desktop 安装及本地 Codex bin 顺序发现启动器；`doctor` 报告来源和缺失的 Desktop 配套文件。`Changed files` 合并 `worker_event_files` 与 `workspace_delta_files`，完整列表保存在 `summary.json`。结构化失败保留恢复动作和部分进展；`provider_stalled` 可重试或交接，`context_window_exceeded` 使用新交接，`usage_limit_exceeded` 切换路由或等待。Plus 用户可将 heavy 用于架构与疑难分析，再用 standard 实施、economy 处理小修改。
 
 ### 运行期调控（App Server）
 

@@ -270,6 +270,14 @@ class InstallerTests(unittest.TestCase):
         self.assertFalse(again["changed"])
         self.assertIsNone(again["backup"])
 
+    def test_install_stage_uses_default_directory_mode_for_acl_inheritance(self):
+        with mock.patch.object(installer.os, "mkdir", wraps=installer.os.mkdir) as mkdir:
+            result = installer.install(home=self.home)
+        stage_calls = [call for call in mkdir.call_args_list if Path(call.args[0]).name.startswith("stage-")]
+        self.assertTrue(result["changed"])
+        self.assertEqual(len(stage_calls), 1)
+        self.assertEqual(stage_calls[0].args[1:], (0o777,))
+
     def test_existing_unowned_plugin_is_preserved(self):
         target = self.home/".gemini/config/plugins/agy-codex"
         target.mkdir(parents=True)

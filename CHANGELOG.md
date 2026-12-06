@@ -1,11 +1,27 @@
 # Changelog
 
-## Unreleased
+## 0.3.3 — 2026-12-06
 
 - Isolate the installer platform predicate and test CODEX_HOME so offline tests do not depend on the host OS or existing Codex configuration.
 - Capture CLI JSON output in the inbox alias test; validate it as JSON.
 - Run the existing offline matrix on pushes and pull requests targeting main, while retaining manual dispatch.
 - Align README and generic Skill guidance with the current runtime.
+
+- Make installer output safe on non-UTF-8 consoles.
+
+- Discover Windows Desktop launchers and report launcher diagnostics; keep quota discovery compatible with older App Servers and validate cache freshness.
+- Preserve structured failures, recovery actions, partial progress, usage, context and separate file-change sources across runs.
+- Fix deadline grace, soft-brake accounting, tier precedence and handoff objective retention.
+- Clarify host-neutral orchestration, Plus tier selection and recovery decisions.
+
+## 0.3.2 — 2026-12-02
+
+- Interrupt silent Turns after `--first-activity-timeout` and report `provider_stalled`.
+- Attribute quota to the effective model route and warn when an account window reaches 85%.
+- Preserve inherited ACLs for Python scratch directories in isolated Windows TEMP.
+- Include Git worktree changes from shell and Python edits in Run summaries and handoffs.
+- Carry external reference directories across handoffs using repeatable `--ro-dir`.
+- Document tiered timeouts, Windows line endings, and sandbox versus host verification.
 
 ## 0.3.1 — 2026-11-29
 

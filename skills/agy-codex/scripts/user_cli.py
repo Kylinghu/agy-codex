@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import codecs
 import json
 from pathlib import Path
 import signal
@@ -79,8 +80,15 @@ def _run_summary(state, summary_data=None):
         "backend": state.get("backend"),
         "model_provider": state.get("model_provider"),
         "codex_requested": state.get("codex_requested"),
+        "requested_tier": state.get("requested_tier"),
+        "model_selection_source": state.get("model_selection_source"),
+        "thread_default_effort": state.get("thread_default_effort"),
+        "requested_effort": state.get("requested_effort"),
+        "reported_turn_effort": state.get("reported_turn_effort"),
         "sandbox": state.get("sandbox"),
+        "read_only_dirs": state.get("read_only_dirs") or [],
         "timeout_seconds": state.get("timeout_seconds"),
+        "first_activity_timeout_seconds": state.get("first_activity_timeout_seconds"),
         "turn_pending": bool(state.get("turn_pending")),
         "active_turn_id": state.get("active_turn_id"),
         "inbox_window": state.get("inbox_window"),
@@ -92,12 +100,17 @@ def _run_summary(state, summary_data=None):
         "started_at": state.get("started_at"),
         "ended_at": state.get("ended_at"),
     }
-    for extra_key in ("auto_reconciled", "auto_reconcile_error", "soft_brake_at", "grace_seconds_added"):
+    for extra_key in ("auto_reconciled", "auto_reconcile_error", "soft_brake_at", "grace_seconds_added",
+                      "route_scope", "quota_applies", "quota_warning", "failure_reason", "git_snapshot_error",
+                      "next_action", "backend_error", "result_kind", "context", "worker_event_files", "workspace_delta_files",
+                      "requested_tier", "model_selection_source", "thread_default_effort", "requested_effort", "reported_turn_effort",
+                      "soft_brake_attempted", "soft_brake_accepted", "soft_brake_error"):
         if state.get(extra_key) is not None:
             out[extra_key] = state[extra_key]
-    if summary_data is not None:
-        raw_files = summary_data.get("changed_files", [])
+    if summary_data is not None or "changed_files" in state:
+        raw_files = state.get("changed_files", (summary_data or {}).get("changed_files", []))
         out["changed_files"] = list(dict.fromkeys(f for f in raw_files if isinstance(f, str) and f))
+    if summary_data is not None:
         out["commands_count"] = len(summary_data.get("commands", []))
     progress_path = Path(state["artifact_dir"]) / "progress.json" if state.get("artifact_dir") else None
     if progress_path and progress_path.is_file():
@@ -180,10 +193,9 @@ def _cmd_run(args, ws):
     progress_path = runtime.run_dir_for(ws, run_id) / "progress.json"
     reporter = CliProgress(progress_path, run_id, stream=None if args.quiet else sys.stderr)
 
-    from routing import cached_quota_warning
-    quota_warning = cached_quota_warning(ws.state_dir, requested=codex_override or None)
-    if quota_warning and not args.quiet:
-        print(f"[agy-codex quota {quota_warning['level']}] {quota_warning['message']}", file=sys.stderr, flush=True)
+    def on_quota_warning(warning):
+        if not args.quiet:
+            print(f"[agy-codex quota {warning['level']}] {warning['message']}", file=sys.stderr, flush=True)
 
     try:
         state, summary_data = execute_run(
@@ -191,6 +203,7 @@ def _cmd_run(args, ws):
             run_id=run_id,
             resume=args.resume,
             handoff_from=args.handoff_from,
+            read_only_dirs=args.ro_dir,
             codex=codex_override or None,
             tier=args.tier,
             backend_override=args.backend,
@@ -198,8 +211,10 @@ def _cmd_run(args, ws):
             output_schema=output_schema,
             codex_cmd=launcher,
             timeout=args.timeout,
+            first_activity_timeout=args.first_activity_timeout,
             cancel=cancel,
             on_progress=reporter.emit,
+            on_quota_warning=on_quota_warning,
             owner_kind="lightweight",
             auto_reconcile=True,
         )
@@ -208,23 +223,25 @@ def _cmd_run(args, ws):
         if prev_term is not None:
             signal.signal(signal.SIGTERM, prev_term)
 
-    reporter.finish(state["status"])
+    reporter.finish(state["status"], changed_files=state.get("changed_files"))
     out = _run_summary(state, summary_data)
-    if quota_warning:
-        out["quota_warning"] = quota_warning
     if args.json:
-        print(json.dumps(out, ensure_ascii=False, indent=2))
+        print(json.dumps(out, ensure_ascii=_json_ascii(), indent=2))
     else:
         print(f"Run {out['run_id']} ({out['status']}) | Thread: {out['thread_id'] or 'none'} | "
               f"Backend: {out['backend'] or 'none'} | {out['elapsed_seconds']}s")
         if out.get("changed_files"):
-            print("Changed files: " + ", ".join(out["changed_files"]))
+            from runtime import summarize_changed_files
+            print("Changed files: " + summarize_changed_files(out["changed_files"]))
         if out.get("usage"):
-            print("Usage: " + json.dumps(out["usage"], ensure_ascii=False))
+            print("Usage: " + json.dumps(out["usage"], ensure_ascii=_json_ascii()))
         if out.get("result_path"):
             print("Result file: " + out["result_path"])
         if out.get("error"):
-            print("Error: " + out["error"])
+            reason = f" [{out['failure_reason']}]" if out.get("failure_reason") else ""
+            print(f"Error{reason}: " + out["error"])
+        if out.get("git_snapshot_error"):
+            print("Git change tracking unavailable: " + out["git_snapshot_error"])
         if out.get("result_excerpt"):
             print("\n" + out["result_excerpt"])
     return 0 if state["status"] == "completed" else 2
@@ -238,7 +255,7 @@ def _cmd_status(args, ws):
         launcher = resolve_codex(args.codex) if args.codex else None
         state = reconcile_run(ws, rid, codex_cmd=launcher)
         out = _run_summary(state)
-        print(json.dumps(out, ensure_ascii=False, indent=2) if args.json else
+        print(json.dumps(out, ensure_ascii=_json_ascii(), indent=2) if args.json else
               f"Reconciled {out['run_id']}: {out['status']} (Thread {out['thread_id']})")
         return 0 if state["status"] == "completed" else 2
 
@@ -246,7 +263,7 @@ def _cmd_status(args, ws):
         strict = _strict_status_summary(ws, ticket=args.ticket, verify=args.verify)
         if strict is None:
             raise WorkflowError("Strict Ticket status requires a Git repository.")
-        print(json.dumps(strict, ensure_ascii=False, indent=2) if args.json else
+        print(json.dumps(strict, ensure_ascii=_json_ascii(), indent=2) if args.json else
               strict.get("message") or f"{strict.get('ticket_id')}: {strict.get('status')}")
         return 0
 
@@ -275,7 +292,7 @@ def _cmd_status(args, ws):
             }
 
     if args.json:
-        print(json.dumps(out, ensure_ascii=False, indent=2))
+        print(json.dumps(out, ensure_ascii=_json_ascii(), indent=2))
     else:
         if out.get("kind") == "run":
             print(f"Run {out['run_id']} ({out['status']}) | Thread: {out['thread_id'] or 'none'}")
@@ -369,14 +386,14 @@ def _cmd_inbox(args, ws):
             result = inbox_mod.publish(target, legacy_ticket, args.operation, text)
         else:
             result = inbox_mod.publish(target, args.operation, text)
-    print(json.dumps(result, ensure_ascii=False, indent=2))
+    print(json.dumps(result, ensure_ascii=_json_ascii(), indent=2))
     return 0
 
 
 def _cmd_models(args, ws):
     from routing import probe
     launcher = resolve_codex(args.codex) if args.codex else None
-    print(json.dumps(probe(ws, codex_cmd=launcher, refresh=args.refresh), ensure_ascii=False, indent=2))
+    print(json.dumps(probe(ws, codex_cmd=launcher, refresh=args.refresh), ensure_ascii=_json_ascii(), indent=2))
     return 0
 
 
@@ -386,7 +403,7 @@ def _cmd_doctor(args):
     launcher = resolve_codex(args.codex) if args.codex else None
     result = doctor(cwd, launcher, require_git=args.require_git, check_windows_sandbox=True)
     if args.json:
-        print(json.dumps(result, ensure_ascii=False, indent=2))
+        print(json.dumps(result, ensure_ascii=_json_ascii(), indent=2))
     else:
         print("执行环境检查通过。" if result["static_checks_passed"] else "执行环境需要处理：")
         print("Python: " + result["python_executable"])
@@ -401,7 +418,18 @@ def _cmd_doctor(args):
     return 0 if result["static_checks_passed"] else 2
 
 
+def _json_ascii():
+    return codecs.lookup(sys.stdout.encoding or "ascii").name != "utf-8"
+
+
+def _configure_output():
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="backslashreplace")
+
+
 def main(argv=None):
+    _configure_output()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cwd", "--repo", dest="top_cwd", default=None,
                         help="Target workspace directory (Git or non-Git)")
@@ -423,10 +451,16 @@ def main(argv=None):
     run_p.add_argument("--tier", default=None)
     run_p.add_argument("--sandbox", choices=SANDBOX_MODES, default="workspace-write")
     run_p.add_argument("--read-only", action="store_true", help="Run with sandbox=read-only")
+    run_p.add_argument("--ro-dir", metavar="DIR", action="append", default=[],
+                       help="Repeatable external reference directory. Uses existing OS/NTFS read access. "
+                            "Does not grant sandbox write access or change writable roots.")
     run_p.add_argument("--schema", default=None, help="Optional JSON Schema file path")
     run_p.add_argument("--backend", choices=("auto", "app-server", "exec"), default=None)
     run_p.add_argument("--timeout", type=int, default=None,
-                       help="Timeout seconds (default scales by effort/tier: 900s low, 1200s medium, 1800s high/standard, 2400s xhigh/heavy)")
+                       help="Run timeout in seconds. Keep the default unless deliberately shortening the run: "
+                            "900 low, 1200 medium, 1800 high/standard, 2400 xhigh/heavy.")
+    run_p.add_argument("--first-activity-timeout", type=int, default=runtime.FIRST_ACTIVITY_TIMEOUT,
+                       help=f"Seconds after Turn start without model/tool activity (default {runtime.FIRST_ACTIVITY_TIMEOUT}, 0 disables).")
     run_p.add_argument("--codex", default=None)
     run_p.add_argument("--quiet", action="store_true", help="Suppress stderr live progress lines")
     run_p.add_argument("--json", action="store_true")
@@ -482,7 +516,7 @@ def main(argv=None):
         raise WorkflowError(f"Unsupported action: {args.action}")
     except (WorkflowError, OSError, ValueError, subprocess.SubprocessError) as exc:
         if getattr(args, "json", False):
-            print(json.dumps({"status": "ERROR", "error": str(exc)}, ensure_ascii=False))
+            print(json.dumps({"status": "ERROR", "error": str(exc)}, ensure_ascii=_json_ascii()))
         else:
             print("操作未完成：" + str(exc), file=sys.stderr)
         return 2

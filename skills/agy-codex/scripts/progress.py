@@ -74,6 +74,8 @@ class CliProgress:
             self.state["last_heartbeat_at"] = now()
             self._flush(force=True)
             return
+        elif kind == "context":
+            self.state["context"] = event.get("context")
         else:
             return
         self.state["last_event_at"] = now()
@@ -87,6 +89,9 @@ class CliProgress:
             return (f"[agy-codex {self.run_id}] {final_status} ({elapsed}s) | "
                     f"cmds={self.state['commands_completed']}{files}{recent}")
         active = f", running={self.state['commands_running']}" if self.state["commands_running"] else ""
+        utilization = (self.state.get("context") or {}).get("estimated_utilization", 0)
+        if utilization >= .75:
+            active += f", ctx={utilization:.0%}"
         return (f"[agy-codex {self.run_id}] {self.state['stage']} ({elapsed}s) | "
                 f"cmds={self.state['commands_completed']}{active}{files}{recent}")
 
@@ -100,6 +105,7 @@ class CliProgress:
         signature = (
             self.state["stage"], self.state["commands_completed"],
             self.state["commands_running"], self.state["changed_file_count"],
+            (self.state.get("context") or {}).get("estimated_utilization"),
             final_status,
         )
         should_persist = force or final_status is not None or (tick - self.last_persist >= PERSIST_SECONDS)
@@ -118,7 +124,11 @@ class CliProgress:
             self.last_emit = tick
             self.last_signature = signature
 
-    def finish(self, status):
+    def finish(self, status, *, changed_files=None):
+        if changed_files is not None:
+            self.files = set(changed_files)
+            self.state["changed_file_count"] = len(self.files)
+            self.state["recent_files"] = [_sanitize_name(n) for n in sorted(self.files)[-3:]]
         self._flush(force=True, final_status=status)
 
 

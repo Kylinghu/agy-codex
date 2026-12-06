@@ -898,8 +898,18 @@ def doctor(repo, codex_cmd=None, *, require_git=True, check_windows_sandbox=Fals
         report["git_error"] = "Git was not found on PATH. Use an installed Git executable in this environment."
     launcher = None
     try:
-        launcher = codex_cmd or resolve_codex()
+        if codex_cmd:
+            info = {"launcher": codex_cmd, "path": codex_cmd[0], "source": "explicit", "diagnostic": None}
+        elif resolve_codex is not runtime.resolve_codex:
+            resolved = resolve_codex()
+            info = {"launcher": resolved, "path": resolved[0], "source": "mocked", "diagnostic": None}
+        else:
+            info = runtime.resolve_codex_info()
+        launcher = info["launcher"]
         report["codex_launcher"] = launcher
+        report["codex_launcher_path"] = info["path"]
+        report["codex_launcher_source"] = info["source"]
+        report["codex_companion_diagnostic"] = info["diagnostic"]
         for name, args in (("version", ["--version"]), ("login", ["login", "status"]), ("exec_help", ["exec", "--help"]), ("resume_help", ["exec", "resume", "--help"])):
             p = subprocess.run([*launcher, *args], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20)
             text = p.stdout + p.stderr

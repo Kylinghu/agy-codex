@@ -52,4 +52,9 @@ def observed(directory):
     path = directory/"round-usage.json"
     if not path.exists():
         return {}
-    return read_json(path).get("usage", {})
+    try:
+        data = read_json(path)
+        value = data.get("usage", {}) if isinstance(data, dict) else {}
+        return value if isinstance(value, dict) else {}
+    except (OSError, ValueError):
+        return {}
