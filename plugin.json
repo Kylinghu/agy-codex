@@ -2,8 +2,8 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "agy-codex",
   "displayName": "AGY Codex",
-  "version": "0.3.3",
-  "description": "Antigravity host agent and Codex CLI collaboration with native Threads, live inbox control, autonomous engineering and optional Strict Workflow.",
+  "version": "1.0.0",
+  "description": "Wave 1 brings native Codex threads, image input, live run control, checkpoints and independent read-only review to Antigravity.",
   "author": {
     "name": "Kylinghu",
     "url": "https://github.com/Kylinghu"
@@ -15,12 +15,12 @@
     "codex",
     "gemini",
     "plugin",
-    "workflow",
+    "codex-cli",
     "code-review"
   ],
   "suggestedPrompts": [
-    "/agy-codex 修复这个问题并补充必要验证，常规工程选择直接推进。",
-    "/agy-codex 延续上次会话继续完成剩余改动，不要重复扫描无关文件。",
-    "/agy-codex 按 PLAN.md 中已确认的任务顺序执行，逐项复审，通过后继续下一项。"
+    "/agy-codex 根据这张截图修复布局错位，验证窄屏和宽屏显示。",
+    "/agy-codex 继续上次任务，先核对未完成的命令，再完成剩余验证。",
+    "/agy-codex 独立只读复审上次改动，对照原始需求和测试结果列出缺陷与证据缺口。"
   ]
 }

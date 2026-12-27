@@ -1,188 +1,188 @@
-"""Unit tests for v0.3.1 field-hardening improvements (timeout grace, auto-reconcile, handoff, TEMP isolation, models cli_args)."""
+"""Field regressions for activity, isolated TEMP, safe handoff and late completion."""
 from __future__ import annotations
 
-import json
 import os
 from pathlib import Path
 import stat
 import sys
-import tempfile
 import unittest
 from unittest import mock
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-SCRIPTS = REPO_ROOT / "skills/agy-codex/scripts"
-if str(SCRIPTS) not in sys.path:
-    sys.path.insert(0, str(SCRIPTS))
-
+from support import FAKE_APP, OfflineCase
+from backends.rpc import Client, RpcError
+from progress import Activity
 import routing
 import runtime
-import user_cli
-from backends import codex_app_server
-import test_protocol
-
-FAKE_APP = Path(__file__).resolve().parent / "fake_app_server.py"
 
 
-class V031HardeningTests(unittest.TestCase):
+class RunHardeningTests(OfflineCase):
     def setUp(self):
-        self.f = test_protocol.ProtocolTests("test_pass_has_independent_tests_diff_and_persistent_session")
-        self.f.setUp()
-        self.addCleanup(self.f.doCleanups)
-        self.mutex_dir = Path(self.f.temp.name) / "isolated-mutex"
-        self.mutex_dir.mkdir(parents=True, exist_ok=True)
-        p = mock.patch.object(runtime, "_mutex_base", return_value=self.mutex_dir)
-        p.start()
-        self.addCleanup(p.stop)
-        self.ws = runtime.resolve_workspace(self.f.repo)
-        self.fake_cmd = [sys.executable, str(FAKE_APP)]
+        super().setUp()
+        self.ws = runtime.resolve_workspace(self.make_nongit())
+        self.launcher = [sys.executable, str(FAKE_APP)]
 
-    def mode(self, **extra):
-        runtime.atomic_json(self.f.repo / ".git" / "fake-app-control.json", extra)
+    def worker(self, prompt="Check the project.", **kwargs):
+        return runtime.execute_run(self.ws, prompt, codex_cmd=self.launcher, timeout=15, **kwargs)
 
-    def calls(self, method=None):
-        path = self.f.repo / ".git" / "fake-app-calls.jsonl"
-        rows = [json.loads(l) for l in path.read_text(encoding="utf-8").splitlines()] if path.is_file() else []
-        return [r for r in rows if r.get("method") == method] if method else rows
+    def test_activity_deduplicates_exec_and_native_paths_and_keeps_move_targets(self):
+        activity = Activity(primary_thread_id="root")
+        for name in ("b.py", "a.py", "", "b.py"):
+            activity.feed({"type": "item.completed", "item": {
+                "type": "file_change", "changes": [{"path": name}]}})
+        activity.feed({"method": "item/completed", "params": {"threadId": "child", "item": {
+            "type": "fileChange", "changes": [{"path": "a.py", "kind": {"movePath": "c.py"}}]}}})
+        result = activity.finish("completed")
+        self.assertEqual(result["observed_files"], ["a.py", "b.py", "c.py"])
+        self.assertEqual(result["recent_files"], ["b.py", "a.py", "c.py"])
 
-    def test_event_summary_deduplicates_changed_files_in_order(self):
-        s = runtime.EventSummary()
-        for path in ("a.py", "b.py", "a.py", "", "c.py", "b.py"):
-            raw = json.dumps({
-                "type": "item.completed",
-                "item": {"type": "file_change", "changes": [{"path": path}]},
-            }).encode("utf-8")
-            s.feed(raw)
-        self.assertEqual(s.data["changed_files"], ["a.py", "b.py", "c.py"])
-
-    def test_tiered_default_timeout_scales_by_effort_and_tier(self):
-        self.assertEqual(runtime.default_timeout_for({"reasoning_effort": "low"}), 900)
-        self.assertEqual(runtime.default_timeout_for({"reasoning_effort": "medium"}), 1200)
-        self.assertEqual(runtime.default_timeout_for({"reasoning_effort": "high"}), 1800)
-        self.assertEqual(runtime.default_timeout_for({"reasoning_effort": "xhigh"}), 2400)
-        self.assertEqual(runtime.default_timeout_for({}, tier="standard"), 1800)
-        self.assertEqual(runtime.default_timeout_for({}, tier="heavy"), 2400)
-        self.assertEqual(runtime.default_timeout_for({}), 900)
-
-    def test_isolated_temp_dir_outside_worktree_and_cleans_readonly_files(self):
-        with runtime.isolated_temp_dir("RUN-20261129-000001-abc123", enabled=True) as tdir:
-            self.assertIsNotNone(tdir)
-            self.assertTrue(tdir.is_dir())
-            # Must be outside Git worktree and outside .git
-            self.assertFalse(tdir.is_relative_to(self.ws.root_path))
-            nested = tdir / "sub" / "locked.txt"
-            nested.parent.mkdir(parents=True)
-            nested.write_text("sandbox temp", encoding="utf-8")
-            os.chmod(nested, stat.S_IREAD)
-        self.assertFalse(tdir.exists(), "Host cleanup must remove isolated temp dir including read-only files")
-
-    def test_app_server_receives_workspace_write_writable_roots_when_temp_isolated(self):
-        state, _ = runtime.execute_run(
-            self.ws, "Check isolated temp.", codex_cmd=self.fake_cmd,
-            backend_override="app-server", timeout=15, isolate_temp=True,
-        )
+    def test_implicit_tier_budget_survives_runtime_resolution_and_publication(self):
+        self.configure(routing={"default_tier": "heavy", "tiers": {"heavy": {"model": "fixture-model"}}})
+        state, _ = runtime.execute_run(self.ws, "Inspect the fixture.", codex_cmd=self.launcher,
+                                       sandbox="read-only")
         self.assertEqual(state["status"], "completed", state)
-        self.assertTrue(state["isolated_temp"])
-        tcalls = self.calls("turn/start")
-        self.assertEqual(len(tcalls), 1)
-        policy = tcalls[0]["params"].get("sandboxPolicy")
-        self.assertIsInstance(policy, dict)
-        self.assertEqual(policy["type"], "workspaceWrite")
-        self.assertEqual(len(policy["writableRoots"]), 2)
-        self.assertEqual(Path(policy["writableRoots"][0]).resolve(), self.ws.root_path.resolve())
-        # Temp dir should already be cleaned up after execute_run returns.
-        self.assertFalse(Path(policy["writableRoots"][1]).exists())
+        saved = runtime.read_json(Path(state["artifact_dir"]) / "summary.json")
+        self.assertEqual(saved["timeout_seconds"], 2400)
+        self.assertEqual(saved["timeout_source"], "tier")
+        self.assertEqual(saved["provenance"]["model"], "tier")
+        self.assertEqual(saved["provenance"]["effort"], "native")
+        self.assertNotIn("effort", self.calls("turn/start")[0]["params"])
 
-    def test_handoff_from_starts_fresh_thread_and_allows_provider_or_model_change(self):
-        first, _ = runtime.execute_run(
-            self.ws, "Phase 1 refactor auth module.",
-            codex={"model": "codex/gpt-6.2-sol", "reasoning_effort": "high"},
-            codex_cmd=self.fake_cmd, timeout=15,
-        )
-        self.assertEqual(first["status"], "completed")
+    def test_temp_cleanup_records_success_on_exception_even_with_read_only_files(self):
+        cleanup = {}
+        with self.assertRaisesRegex(RuntimeError, "worker stopped"):
+            with runtime.isolated_temp_dir(runtime.make_run_id(), enabled=True, cleanup=cleanup) as temp:
+                self.assertTrue(temp.is_relative_to(self.state_root))
+                self.assertFalse(temp.is_relative_to(self.ws.root_path))
+                locked = temp / "sub" / "locked.txt"
+                locked.parent.mkdir()
+                locked.write_bytes(b"temporary")
+                os.chmod(locked, stat.S_IREAD)
+                raise RuntimeError("worker stopped")
+        self.assertFalse(temp.exists())
+        self.assertEqual(cleanup["cleanup_status"], "cleaned")
+        self.assertEqual(cleanup["residual_count"], 0)
+        self.assertIsNone(cleanup["first_error_type"])
 
-        # Cannot combine --resume and --handoff-from
+    def test_network_policy_is_independent_of_isolated_writable_roots(self):
+        for network, access in (("enabled", True), ("restricted", False), ("inherit", None)):
+            with self.subTest(network=network):
+                state, _ = self.worker(isolate_temp=True, network=network)
+                self.assertEqual(state["status"], "completed", state)
+                self.assertTrue(state["isolated_temp"])
+                policy = self.calls("turn/start")[-1]["params"]["sandboxPolicy"]
+                self.assertEqual(policy["type"], "workspaceWrite")
+                self.assertIs(policy.get("networkAccess"), access)
+                self.assertEqual(policy["writableRoots"], [str(self.ws.root_path), state["temp_dir"]])
+                self.assertFalse(Path(state["temp_dir"]).exists())
+                saved = runtime.read_json(Path(state["artifact_dir"]) / "summary.json")
+                self.assertEqual((saved["cleanup_status"], saved["residual_count"]), ("cleaned", 0))
+
+    def test_handoff_uses_checkpoint_in_fresh_thread_and_can_change_provider(self):
+        refs = self.make_nongit("资料")
+        first, _ = self.worker("Refactor the module.", read_only_dirs=[refs, refs / "."],
+                               codex={"model": "fixture-model", "reasoning_effort": "high"})
+        self.assertEqual(first["status"], "completed", first)
         with self.assertRaisesRegex(runtime.WorkflowError, "Cannot combine"):
-            runtime.execute_run(
-                self.ws, "Invalid combo", resume="last", handoff_from="last",
-                codex_cmd=self.fake_cmd, timeout=15,
-            )
+            self.worker(resume="last", handoff_from="last")
+        with self.assertRaisesRegex(runtime.WorkflowError, "Cannot change provider"):
+            self.worker(resume=first["run_id"], codex={"model_provider": "proxy"})
 
-        # Handoff from first Run onto a different model/provider (clean new Thread)
-        self.mode(provider="magpie")
-        second, _ = runtime.execute_run(
-            self.ws, "Finish remaining unit tests.",
-            handoff_from=first["run_id"],
-            codex={"model": "agentrouter/gpt-6.2-sol", "model_provider": "magpie", "reasoning_effort": "high"},
-            codex_cmd=self.fake_cmd, timeout=15,
-        )
+        checkpoint = runtime.read_json(first["checkpoint_path"])
+        checkpoint.update(last_failed_command={"command": "pytest", "exit_code": 7, "output_tail": "tail-marker"},
+                          unresolved_commands=[{"command": "retry-check"}],
+                          verified_checks=[{"check_id": "check-marker", "result": "passed"}],
+                          workspace_delta_files=["value.py", "checkpoint-only.txt"])
+        runtime.atomic_json(first["checkpoint_path"], checkpoint)
+        second, _ = self.worker("Complete verification.", handoff_from=first["run_id"],
+                                codex={"model": "fixture-upgrade", "model_provider": "proxy"})
         self.assertEqual(second["status"], "completed", second)
         self.assertEqual(second["handed_off_from"], first["run_id"])
         self.assertIsNone(second["continued_from"])
         self.assertNotEqual(second["thread_id"], first["thread_id"])
-        handoff_prompt = (Path(second["artifact_dir"]) / "prompt.txt").read_text(encoding="utf-8")
-        self.assertIn(f"[HANDOFF CONTEXT FROM {first['run_id']}", handoff_prompt)
-        self.assertIn("Phase 1 refactor auth module.", handoff_prompt)
-        self.assertIn("value.py", handoff_prompt)
+        self.assertEqual(second["model_provider"], "proxy")
+        self.assertEqual(second["backend_model"], "fixture-upgrade")
+        self.assertEqual(second["read_only_dirs"], [str(refs)])
+        self.assertEqual(self.calls("thread/resume"), [])
+        self.assertEqual(len(self.calls("thread/start")), 2)
+        turn = self.calls("turn/start")[-1]["params"]
+        self.assertNotIn(str(refs), turn["sandboxPolicy"].get("writableRoots", []))
+        prompt = turn["input"][0]["text"]
+        self.assertEqual(prompt, (Path(second["artifact_dir"]) / "prompt.txt").read_text(encoding="utf-8"))
+        for marker in (first["run_id"], "Refactor the module.", "Complete verification.", "value.py",
+                       "checkpoint-only.txt", "tail-marker", "retry-check", "check-marker", str(refs)):
+            self.assertIn(marker, prompt)
 
-    def test_models_probe_includes_cli_args_and_quota_status_and_preflight_warning(self):
-        data = routing.probe(self.ws, codex_cmd=self.fake_cmd)
-        self.assertIn("quota_status", data)
+    def test_pending_turn_on_same_thread_blocks_older_run_resume_and_handoff(self):
+        first, _ = self.worker(profile="audit")
+        self.assertEqual(first["status"], "completed", first)
+        pending = dict(first, run_id=runtime.make_run_id(), started_ns=first["started_ns"] + 1,
+                       status="interrupted", turn_pending=True, active_turn_id="unconfirmed")
+        runtime.save_run(self.ws, pending)
+        calls = self.calls()
+        for option in ("resume", "handoff_from"):
+            for target in ("last", first["run_id"], pending["run_id"]):
+                with self.subTest(option=option, target=target), \
+                        self.assertRaisesRegex(runtime.WorkflowError, "turn_pending=True"):
+                    self.worker(**{option: target})
+        self.assertEqual(self.calls(), calls)
+        self.assertEqual(len(runtime.list_runs(self.ws)), 2)
+
+    def test_probe_reports_provider_cli_args_and_offline_quota_warning(self):
+        data = routing.probe(self.ws, codex_cmd=self.launcher)
         self.assertEqual(data["quota_status"]["level"], "ok")
-        self.assertTrue(data["models"])
-        first_model = data["models"][0]
-        self.assertEqual(first_model["provider"], "openai")
-        self.assertTrue(first_model["allowed_by_policy"])
-        self.assertEqual(first_model["cli_args"], ["--provider", "openai", "--model", first_model["model"]])
+        model = data["models"][0]
+        self.assertEqual(model["provider"], "openai")
+        self.assertTrue(model["allowed_by_policy"])
+        self.assertEqual(model["cli_args"], ["--provider", "openai", "--model", model["model"]])
+        prior_calls = self.calls()
+        catalog = self.ws.state_dir / routing.CATALOG_CACHE
+        original = catalog.read_bytes()
+        requested = {"model": model["model"]}
+        routing.update_quota({"rateLimits": {"primary": {"usedPercent": 100}}},
+                             self.ws.state_dir, self.launcher, requested)
+        warning = routing.cached_quota_warning(self.ws.state_dir, requested=requested, launcher=self.launcher)
+        self.assertEqual(warning["level"], "critical")
+        self.assertIn("primary=100%", warning["message"])
+        self.assertIn("--handoff-from", warning["message"])
+        self.assertEqual(warning["primary_resets_at"], data["quota_status"]["primary_resets_at"])
+        self.assertEqual(catalog.read_bytes(), original)
+        self.assertEqual(self.calls(), prior_calls)
 
-        # Simulate high-usage cached rate limits -> zero-RPC pre-flight warning triggers.
-        cache_path = self.ws.state_dir / "model-catalog-cache.json"
-        cached = runtime.read_json(cache_path)
-        cached["data"]["rate_limits"] = {
-            "ordinaryUsageAllowed": False,
-            "rateLimits": {
-                "primary": {"usedPercent": 100, "windowDurationMins": 300},
-                "secondary": {"usedPercent": 96, "windowDurationMins": 10080},
-                "planType": "plus",
-            },
-        }
-        runtime.atomic_json(cache_path, cached)
-        warn = routing.cached_quota_warning(self.ws.state_dir, requested={"model": "codex/gpt-6.2-sol"})
-        self.assertIsNotNone(warn)
-        self.assertEqual(warn["level"], "critical")
-        self.assertIn("primary=100%", warn["message"])
-        self.assertIn("--handoff-from", warn["message"])
+    def test_auto_reconcile_after_timeout_clears_errors_in_all_durable_views(self):
+        # The fake persists a completed Turn before rejecting its start response.
+        # Translate only that reply to a timeout without waiting on a real deadline.
+        self.mode(ambiguous=True, not_loaded=True, final_text="recovered answer")
+        call = Client.call
 
-    def test_auto_reconcile_on_timeout_resolves_completed_turn_cleanly(self):
-        # Simulate a timeout right as the turn finishes on the App Server: execute_run catches Interrupted("...timeout..."),
-        # and with auto_reconcile=True immediately calls reconcile_run to resolve status cleanly.
-        orig_run = codex_app_server.run
-
-        def timeout_after_turn_bound(*args, **kwargs):
-            state = kwargs["state"]
-            save_fn = kwargs["save_fn"]
-            # First let the fake run complete on disk to obtain a real thread/turn, then fake a timeout while turn_pending.
-            ws = kwargs["ws"]
-            artifact_dir = kwargs["artifact_dir"]
-            # Use fake_app_server in ambiguous mode so thread/turn exist in fake store, then raise timeout Interrupted.
-            self.mode(ambiguous=True, not_loaded=True)
+        def lose_start_reply(client, method, *args, **kwargs):
             try:
-                orig_run(*args, **kwargs)
-            except runtime.WorkflowError:
-                raise runtime.Interrupted("App Server RPC/Turn timeout; inspect the saved Thread before continuing.")
-            return 0
+                return call(client, method, *args, **kwargs)
+            except RpcError as exc:
+                if method == "turn/start" and exc.message == "ambiguous submission":
+                    raise runtime.Interrupted("Turn timeout after submission") from exc
+                raise
 
-        with mock.patch.object(codex_app_server, "run", side_effect=timeout_after_turn_bound):
-            state, _ = runtime.execute_run(
-                self.ws, "Run final test suite.",
-                codex_cmd=self.fake_cmd, backend_override="app-server",
-                timeout=15, auto_reconcile=True,
-            )
-        self.assertEqual(state["status"], "completed", state)
-        self.assertFalse(state["turn_pending"])
-        self.assertTrue(state.get("auto_reconciled"))
-        self.assertIsNone(state.get("error"))
-        self.assertTrue(Path(state["result_path"]).is_file())
+        with mock.patch.object(Client, "call", lose_start_reply):
+            state, summary = self.worker(auto_reconcile=True)
+        self.assertTrue(state.get("auto_reconciled"), state)
+        self.assertEqual(Path(state["result_path"]).read_text(encoding="utf-8"), "recovered answer")
+        directory = Path(state["artifact_dir"])
+        for view in (state, summary, runtime.load_run(self.ws, state["run_id"]),
+                     runtime.read_json(directory / "summary.json"), runtime.read_json(state["checkpoint_path"])):
+            self.assertEqual(view["status"], "completed")
+            self.assertFalse(view["turn_pending"])
+            for key in ("failure_reason", "next_action", "error", "runtime_error"):
+                self.assertNotIn(key, view)
+            history, = view["reconcile_history"]
+            self.assertEqual(history["failure_reason"], "timeout")
+            self.assertEqual(history["turn_id"], state["last_turn_id"])
+        self.assertTrue(self.calls("thread/read"))
+        self.assertEqual(self.calls("thread/resume"), [])
+        self.assertEqual(len(self.calls("turn/start")), 1)
+        calls = self.calls()
+        again = runtime.reconcile_run(self.ws, state["run_id"], codex_cmd=self.launcher)
+        self.assertEqual(again["reconcile_history"], state["reconcile_history"])
+        self.assertEqual(self.calls(), calls)
 
 
 if __name__ == "__main__":

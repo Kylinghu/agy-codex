@@ -1,5 +1,9 @@
 """Noninteractive Codex exec backend adapter (Git & non-Git)."""
-from runtime import FIRST_ACTIVITY_TIMEOUT, FirstActivity, atomic_json, codex_exec_flags, now, run_process
+import json
+
+from common import FIRST_ACTIVITY_TIMEOUT, FirstActivity, WorkflowError, atomic_json, now
+from platform_windows import run_process
+from config import codex_exec_flags
 
 
 def run(ws, state, save_fn, launcher, requested, artifact_dir, prompt, on_line, *,
@@ -10,6 +14,18 @@ def run(ws, state, save_fn, launcher, requested, artifact_dir, prompt, on_line, 
     if thread_id:
         argv.append("resume")
     argv += codex_exec_flags(requested)
+    network = state.get("network", "restricted")
+    if sandbox == "workspace-write" and network != "inherit":
+        argv += ["-c", "sandbox_workspace_write.network_access=" + json.dumps(network == "enabled")]
+    if sandbox == "read-only" and network == "enabled":
+        raise WorkflowError("Read-only with enabled network requires App Server.")
+    for key, field in (("max_subagents", "max_concurrent_threads_per_session"),
+                       ("subagent_effort", "default_subagent_reasoning_effort")):
+        if state.get(key) is not None:
+            argv += ["-c", f"agents.{field}=" + json.dumps(state[key])]
+    for ref in state.get("evidence_refs", ()):
+        if ref["type"] == "localImage":
+            argv += ["--image", ref["path"]]
     if not ws.is_git:
         argv.append("--skip-git-repo-check")
     argv += ["--json", "-o", str(artifact_dir / "last-message.md")]
@@ -20,7 +36,7 @@ def run(ws, state, save_fn, launcher, requested, artifact_dir, prompt, on_line, 
     argv.append("-")
     atomic_json(artifact_dir / "invocation.json", {
         "backend": "exec", "argv": argv, "cwd": str(ws.root_path),
-        "sandbox": sandbox, "started_at": now(), "codex_requested": requested,
+        "sandbox": sandbox, "network": network, "started_at": now(), "codex_requested": requested,
     })
     state["backend"] = "exec"
     save_fn()
@@ -32,6 +48,7 @@ def run(ws, state, save_fn, launcher, requested, artifact_dir, prompt, on_line, 
             return
         kind = event.get("type")
         if kind == "turn.started":
+            state["effort_confirmation"] = "accepted_not_reported"
             activity.bind()
         elif kind in ("turn.completed", "turn.failed"):
             activity.observe()

@@ -1,294 +1,208 @@
-"""Slice 2 tests: Strict slimming, plugin read-only reviewer, snapshot reduction, and model catalog TTL cache."""
+"""Offline installer, CLI inbox/status and independent catalog/cache contracts."""
 from __future__ import annotations
 
-import asyncio
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
+import importlib.util
 import io
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
 import time
 import unittest
 from unittest import mock
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-SCRIPTS = REPO_ROOT / "skills/agy-codex/scripts"
-if str(SCRIPTS) not in sys.path:
-    sys.path.insert(0, str(SCRIPTS))
-
-import agy_adapter
-import controller as sa
+from support import FAKE_APP, OfflineCase, REPO_ROOT
+import inbox
 import routing
 import runtime
-import smoke
-import test_protocol
-
-FAKE_APP_SERVER = Path(__file__).resolve().parent / "fake_app_server.py"
+import user_cli
 
 
-class Slice2SlimmingTests(unittest.TestCase):
+class InstallerTests(OfflineCase):
     def setUp(self):
-        self.f = test_protocol.ProtocolTests("test_pass_has_independent_tests_diff_and_persistent_session")
-        self.f.setUp()
-        self.addCleanup(self.f.doCleanups)
-        self.codex_home = Path(self.f.temp.name) / "codex-home"
-        self.codex_home.mkdir()
-        env_patch = mock.patch.dict(os.environ, {"CODEX_HOME": str(self.codex_home)})
-        env_patch.start()
-        self.addCleanup(env_patch.stop)
+        super().setUp()
+        spec = importlib.util.spec_from_file_location("agy_installer", REPO_ROOT / "install.py")
+        self.installer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.installer)
 
-    def test_fast_preflight_skips_full_doctor_unless_requested(self):
-        self.f.create()
-        async def reviewer(prompt, schema):
-            return self.f.review()
-
-        with mock.patch.object(agy_adapter, "doctor", side_effect=AssertionError("full doctor should not run")) as doc_mock:
-            result = asyncio.run(agy_adapter.run_workflow(
-                agent_fn=lambda **kw: reviewer,
-                phase_fn=lambda v: None,
-                log_fn=lambda v: None,
-                workflow_args={"ticket": self.f.ticket_id},
-                controller=self.f.controller,
-                preflight=True,
-            ))
-            self.assertEqual(result["status"], "PASS", result)
-            self.assertEqual(doc_mock.call_count, 0)
-            doctor_json = sa.read_json(self.f.controller.ticket_dir(self.f.ticket_id) / "doctor.json")
-            self.assertEqual(doctor_json["mode"], "fast")
-            self.assertTrue(doctor_json["static_checks_passed"])
-
-    def test_snapshot_calls_reduced_in_create_and_prepare_review(self):
-        orig_snapshot = sa.Controller.snapshot
-        calls = []
-
-        def counting_snapshot(controller_self, *args, **kwargs):
-            calls.append(args)
-            return orig_snapshot(controller_self, *args, **kwargs)
-
-        with mock.patch.object(sa.Controller, "snapshot", autospec=True, side_effect=counting_snapshot):
-            self.f.create()
-            # create() with unchanged files should scan once (not twice).
-            self.assertEqual(len(calls), 1, f"create() scanned {len(calls)} times")
-
-            calls.clear()
-            state = self.f.controller.run(self.f.ticket_id)
-            self.assertEqual(state["status"], "REVIEW", state)
-            # run() scans 3 times (pre-run check, before tests, after tests) instead of 4.
-            self.assertEqual(len(calls), 3, f"run()/_prepare_review() scanned {len(calls)} times")
-
-    def test_config_reviewer_type_override_is_respected(self):
-        self.f.create()
-        sa.atomic_json(self.f.global_config, {"reviewer": {"type_name": "team-ro-reviewer"}})
-        seen = []
-
-        async def reviewer(prompt, schema):
-            return self.f.review()
-
-        def factory(**opts):
-            seen.append(opts)
-            return reviewer
-
-        result = asyncio.run(agy_adapter.run_workflow(
-            agent_fn=factory, phase_fn=lambda v: None, log_fn=lambda v: None,
-            workflow_args={"ticket": self.f.ticket_id}, controller=self.f.controller, preflight=False,
-        ))
-        self.assertEqual(result["status"], "PASS", result)
-        self.assertEqual(seen[0]["type_name"], "team-ro-reviewer")
-        self.assertEqual(
-            self.f.controller.load(self.f.ticket_id)["last_review"]["reviewer_source"],
-            "agy-team-ro-reviewer",
+    def test_project_install_contains_read_only_reviewer_and_runtime_only(self):
+        project = self.make_nongit("项目 A")
+        result = subprocess.run(
+            [sys.executable, "-B", str(REPO_ROOT / "install.py"), "--project", str(project), "--json"],
+            cwd=self.tmp, env={**os.environ, "PYTHONIOENCODING": "cp1252"},
+            capture_output=True, timeout=15,
         )
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        data = json.loads(result.stdout.decode("cp1252"))
+        target = project / ".agents" / "plugins" / "agy-codex"
+        self.assertEqual(Path(data["plugin"]), target)
+        self.assertEqual(data["scope"], "project")
+        self.assertTrue(data["changed"])
+        reviewer = target / "agents" / "agy-codex-reviewer.md"
+        self.assertEqual(reviewer.read_bytes(), (REPO_ROOT / reviewer.relative_to(target)).read_bytes())
+        text = reviewer.read_text(encoding="utf-8")
+        self.assertIn("subagent: true", text)
+        self.assertIn("inheritMcp: false", text)
+        self.assertIn("  - read_file", text)
+        manifest = runtime.read_json(target / self.installer.MARKER)
+        self.assertEqual(manifest["files"], self.installer.files(target))
+        for name in ("backends/rpc.py", "workspace.py", "evidence.py", "_win_sandbox_site/sitecustomize.py"):
+            self.assertIn("skills/agy-codex/scripts/" + name, manifest["files"])
+        self.assertFalse(any(p.name == "smoke.py" or p.suffix == ".pyc" for p in target.rglob("*")))
+        self.assertFalse(self.installer.install(project=project)["changed"])
+        removed = self.installer.install(project=project, uninstall=True)
+        self.assertFalse(target.exists())
+        self.assertTrue((Path(removed["backup"]) / reviewer.relative_to(target)).is_file())
+        self.assertTrue((project / "source.txt").is_file())
 
-    def test_smoke_verify_accepts_plugin_reviewer_and_rejects_self_non_independent(self):
-        self.f.create()
-        async def reviewer(prompt, schema):
-            return self.f.review()
+    def test_unowned_install_directory_is_preserved(self):
+        target, _ = self.installer.locations(self.tmp, None)
+        target.mkdir(parents=True)
+        sentinel = target / "personal.txt"
+        sentinel.write_bytes(b"untouched")
+        for uninstall in (False, True):
+            with self.subTest(uninstall=uninstall):
+                with self.assertRaisesRegex(ValueError, "preserved"):
+                    self.installer.install(home=self.tmp, uninstall=uninstall)
+                self.assertEqual(sentinel.read_bytes(), b"untouched")
 
-        result = asyncio.run(agy_adapter.run_workflow(
-            agent_fn=lambda **kw: reviewer, phase_fn=lambda v: None, log_fn=lambda v: None,
-            workflow_args={"ticket": self.f.ticket_id}, controller=self.f.controller, preflight=False,
-        ))
-        self.assertEqual(result["status"], "PASS", result)
-        ok_res = smoke.verify(self.f.repo, self.f.ticket_id)
-        self.assertTrue(ok_res["passed"], ok_res)
-        self.assertTrue(ok_res["agy_review"], ok_res)
+    def test_windows_locked_directory_sync_restores_on_failure_then_upgrades(self):
+        inst = self.installer
+        target = Path(inst.install(home=self.tmp)["plugin"])
+        stale = target / "skills" / "agy-codex" / "scripts" / "obsolete.py"
+        stale.write_bytes(b"# obsolete")
+        (target / "plugin.json").write_bytes(b'{"name":"agy-codex","version":"0.2.0"}')
+        original = inst.files(target)
+        replace = inst.os.replace
+        sync = inst._sync_in_place
 
-        # Mutate stored reviewer_source to non-independent self review; verify must report failed.
-        tpath = self.f.controller.ticket_dir(self.f.ticket_id) / "ticket.json"
-        state = sa.read_json(tpath)
-        state["last_review"]["reviewer_source"] = "agy-self-non-independent"
-        sa.atomic_json(tpath, state)
-        bad_res = smoke.verify(self.f.repo, self.f.ticket_id)
-        self.assertFalse(bad_res["agy_review"])
-        self.assertFalse(bad_res["passed"])
+        def deny_top_rename(src, dst):
+            if Path(src) == target:
+                error = PermissionError(13, "Access is denied", str(src))
+                error.winerror = 5
+                raise error
+            return replace(src, dst)
 
-    def test_install_script_copies_plugin_reviewer_agent(self):
-        with tempfile.TemporaryDirectory() as td:
-            project_dir = Path(td) / "demo-project"
-            project_dir.mkdir()
-            proc = subprocess.run(
-                [sys.executable, str(REPO_ROOT / "install.py"), "--project", str(project_dir)],
-                capture_output=True, text=True, check=False,
-            )
-            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
-            reviewer_md = project_dir / ".agents" / "plugins" / "agy-codex" / "agents" / "agy-codex-reviewer.md"
-            self.assertTrue(reviewer_md.is_file(), "agents/agy-codex-reviewer.md was not installed")
-            text = reviewer_md.read_text(encoding="utf-8")
-            self.assertIn("subagent: true", text)
-            self.assertIn("read_file", text)
+        def fail_during_update(src, dst):
+            if Path(src).name.startswith("stage-"):
+                stale.unlink()
+                (target / "plugin.json").write_bytes(b"partial")
+                raise OSError("injected copy failure")
+            sync(src, dst)
 
-    def test_user_cli_inbox_accepts_message_flag_alias(self):
-        import inbox as inbox_mod
-        import user_cli
-        ws = runtime.resolve_workspace(self.f.repo)
-        rid = "RUN-20261128-000001-abcdef"
-        inbox_dir = runtime.run_dir_for(ws, rid) / "inbox"
-        state = {
-            "schema_version": 1,
-            "run_id": rid,
-            "owner_kind": "lightweight",
-            "ticket_id": None,
-            "round": 1,
-            "cwd": str(ws.root_path),
-            "is_git": True,
-            "backend": "app-server",
-            "status": "running",
-            "inbox_window": None,
-            "inbox_dir": str(inbox_dir),
-            "artifact_dir": str(runtime.run_dir_for(ws, rid)),
-            "started_at": runtime.now(),
-            "started_ns": time.time_ns(),
+        with mock.patch.object(inst, "_is_windows", return_value=True), \
+                mock.patch.object(inst.os, "replace", side_effect=deny_top_rename):
+            with mock.patch.object(inst, "_sync_in_place", side_effect=fail_during_update):
+                with self.assertRaisesRegex(OSError, "injected copy failure"):
+                    inst.install(home=self.tmp)
+            self.assertEqual(inst.files(target), original)
+            result = inst.install(home=self.tmp)
+        self.assertTrue(result["changed"])
+        backup = Path(result["backup"])
+        self.assertEqual(inst.files(backup), original)
+        self.assertFalse(stale.exists())
+        self.assertEqual((target / "plugin.json").read_bytes(), (REPO_ROOT / "plugin.json").read_bytes())
+        self.assertEqual(inst.files(target), runtime.read_json(target / inst.MARKER)["files"])
+        self.assertEqual(list(backup.parent.glob("stage-*")), [])
+
+
+class RunCliTests(OfflineCase):
+    def setUp(self):
+        super().setUp()
+        self.ws = runtime.resolve_workspace(self.make_nongit())
+        self.run_id = runtime.make_run_id()
+        directory = runtime.run_dir_for(self.ws, self.run_id)
+        self.state = {
+            "run_id": self.run_id, "cwd": str(self.ws.root_path), "is_git": False,
+            "backend": "app-server", "status": "running", "activity": "waiting_host_action",
+            "pending_actions": 1, "artifact_dir": str(directory), "inbox_dir": str(directory / "inbox"),
         }
-        runtime.save_run(ws, state, "started")
-        target = inbox_mod.InboxTarget(
-            inbox_dir=inbox_dir,
-            owner_id=rid,
-            load_state=lambda: runtime.load_run(ws, rid),
-            save_state=lambda s, ev=None: runtime.save_run(ws, s, ev),
-            round_number=1,
-        )
-        inbox_mod.open_window(target, state)
-        stdout = io.StringIO()
-        with redirect_stdout(stdout):
-            rc = user_cli.main(["inbox", "steer", "--cwd", str(ws.root_path), "--message", "Add tag", "--json"])
-        self.assertEqual(rc, 0, stdout.getvalue())
-        self.assertIsInstance(json.loads(stdout.getvalue()), dict)
-        hist = inbox_mod.history(target)
-        self.assertEqual(len(hist), 1)
-        self.assertEqual(hist[0]["text"], "Add tag")
 
-    def test_review_input_isolates_done_worker_report_to_file_path(self):
-        import product
-        self.f.create()
-        state = self.f.controller.run(self.f.ticket_id)
-        self.assertEqual(state["status"], "REVIEW")
-        packet = self.f.controller.packet(self.f.ticket_id)
-        self.assertEqual(packet["worker_report"]["outcome"], "done")
+    def cli(self, *args):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            rc = user_cli.main([*args, "--cwd", str(self.ws.root_path), "--json"])
+        self.assertEqual(rc, 0, stderr.getvalue() + stdout.getvalue())
+        return json.loads(stdout.getvalue())
 
-        fresh_data = product.review_input(self.f.controller, state, packet, fresh=True)
-        self.assertNotIn("worker_report", fresh_data)
-        self.assertTrue(Path(fresh_data["worker_report_path"]).is_file())
-        self.assertIn("last_message_path", fresh_data)
+    def test_message_alias_with_image_while_waiting_for_host_action(self):
+        target = runtime.inbox_for(self.ws, self.state)
+        inbox.open_window(target, self.state)
+        image = self.ws.root_path / "图 1.png"
+        image.write_bytes(b"fixture")
+        message = self.cli("inbox", "steer", "--message", "补充标签", "--image", str(image))
+        self.assertEqual(message["status"], "queued")
+        saved, = inbox.history(target)
+        self.assertEqual(saved["id"], message["id"])
+        self.assertEqual(saved["text"], "补充标签")
+        self.assertEqual(saved["images"], [str(image)])
+        self.assertEqual(saved["evidence_refs"][0]["size_bytes"], image.stat().st_size)
 
-        followup_data = product.review_input(self.f.controller, state, packet, fresh=False)
-        self.assertNotIn("worker_report", followup_data)
-        self.assertTrue(Path(followup_data["worker_report_path"]).is_file())
-
-        # Non-done outcomes remain inline so reviewers can act on blockers/decisions immediately.
-        blocked_packet = dict(packet, worker_report={
-            "outcome": "blocked", "summary": "Blocked", "changes": [], "checks": [],
-            "issue": {"kind": "permission", "detail": "d", "evidence": "e", "question": "", "recommendation": "r"},
-        })
-        blocked_data = product.review_input(self.f.controller, state, blocked_packet, fresh=True)
-        self.assertEqual(blocked_data["worker_report"]["outcome"], "blocked")
-
-    def test_installer_windows_locked_dir_falls_back_to_in_place_sync(self):
-        import importlib.util
-        spec = importlib.util.spec_from_file_location("agy_installer", str(REPO_ROOT / "install.py"))
-        inst = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(inst)
-        with tempfile.TemporaryDirectory() as td:
-            home = Path(td)
-            first = inst.install(home=home)
-            target = Path(first["plugin"])
-            stale = target / "skills" / "agy-codex" / "scripts" / "obsolete_v02.py"
-            stale.write_text("# stale\n", encoding="utf-8")
-            (target / "plugin.json").write_text('{"name":"agy-codex","version":"0.2.0"}\n', encoding="utf-8")
-
-            orig_replace = inst.os.replace
-            def deny_top_rename(src, dst):
-                if Path(src) == target:
-                    err = PermissionError(13, "Access is denied", str(src), 5)
-                    err.winerror = 5
-                    raise err
-                return orig_replace(src, dst)
-
-            with mock.patch.object(inst, "_is_windows", return_value=True), \
-                 mock.patch.object(inst.os, "replace", side_effect=deny_top_rename):
-                res = inst.install(home=home)
-            self.assertTrue(res["changed"])
-            self.assertIsNotNone(res["backup"])
-            self.assertFalse(stale.exists(), "Stale file should be removed during in-place sync")
-            expected_ver = json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"]
-            self.assertEqual(json.loads((target / "plugin.json").read_text(encoding="utf-8"))["version"], expected_ver)
-            self.assertTrue((Path(res["backup"]) / "skills" / "agy-codex" / "scripts" / "obsolete_v02.py").is_file())
+    def test_status_counts_delivery_files_separately_from_activity_and_noise(self):
+        self.state.update(status="completed", activity="idle", pending_actions=0,
+                          observed_files=["outside.txt", "new.py", ".tmp/log"],
+                          workspace_delta_files=["new.py", ".tmp/log"], delivery_files=["new.py"])
+        runtime.save_run(self.ws, self.state)
+        result = self.cli("status", "--run", self.run_id)
+        self.assertEqual(result["file_counts"], {
+            "observed_files": 3, "workspace_delta_files": 2, "delivery_files": 1})
+        self.assertEqual(result["progress"]["changed_file_count"], 1)
+        self.assertEqual(result["changed_files"], ["new.py"])
 
 
-class Slice2ModelCatalogCacheTests(unittest.TestCase):
+class CatalogCacheTests(OfflineCase):
     def setUp(self):
-        self.f = test_protocol.ProtocolTests("test_pass_has_independent_tests_diff_and_persistent_session")
-        self.f.setUp()
-        self.addCleanup(self.f.doCleanups)
-        self.codex_home = Path(self.f.temp.name) / "codex-home"
-        self.codex_home.mkdir()
-        self.env_patch = mock.patch.dict(os.environ, {"CODEX_HOME": str(self.codex_home)})
-        self.env_patch.start()
-        self.addCleanup(self.env_patch.stop)
-        self.ws = runtime.resolve_workspace(self.f.repo)
-        self.fake_cmd = [sys.executable, str(FAKE_APP_SERVER)]
+        super().setUp()
+        self.ws = runtime.resolve_workspace(self.make_nongit())
+        self.catalog = self.ws.state_dir / routing.CATALOG_CACHE
+        self.quota = self.ws.state_dir / routing.QUOTA_CACHE
 
-    def _rpc_count(self):
-        path = self.f.repo / ".git" / "fake-app-calls.jsonl"
-        if not path.is_file():
-            return 0
-        return len([l for l in path.read_text(encoding="utf-8").splitlines() if l.strip()])
+    def probe(self, **kwargs):
+        return routing.probe(self.ws, codex_cmd=[sys.executable, str(FAKE_APP)], **kwargs)
 
-    def test_probe_caches_results_and_invalidates_on_refresh_or_config_change(self):
-        first = routing.probe(self.ws, codex_cmd=self.fake_cmd)
+    def test_probe_reuses_catalog_and_invalidates_on_refresh_config_change_and_expiry(self):
+        first = self.probe()
         self.assertFalse(first["from_cache"])
-        first_calls = self._rpc_count()
-        self.assertGreater(first_calls, 0)
-
-        # Second call hits cache with zero new RPC calls.
-        second = routing.probe(self.ws, codex_cmd=self.fake_cmd)
+        self.assertTrue(first["models"])
+        calls = self.calls()
+        self.assertEqual(len(self.calls("model/list")), 1)
+        second = self.probe()
         self.assertTrue(second["from_cache"])
-        self.assertEqual(self._rpc_count(), first_calls)
+        self.assertEqual(self.calls(), calls)
         self.assertEqual(second["models"], first["models"])
-
-        # Explicit refresh bypasses cache.
-        refreshed = routing.probe(self.ws, codex_cmd=self.fake_cmd, refresh=True)
+        self.mode(models=["refreshed-model"])
+        refreshed = self.probe(refresh=True)
         self.assertFalse(refreshed["from_cache"])
-        after_refresh_calls = self._rpc_count()
-        self.assertGreater(after_refresh_calls, first_calls)
+        self.assertEqual(refreshed["models"][0]["model"], "refreshed-model")
+        self.assertEqual(len(self.calls("model/list")), 2)
+        (self.codex_home / "config.toml").write_text('model = "different"\n', encoding="utf-8")
+        self.assertFalse(self.probe()["from_cache"])
+        self.assertEqual(len(self.calls("model/list")), 3)
+        raw = runtime.read_json(self.catalog)
+        raw["cached_at"] = time.time() - routing.CATALOG_TTL_SECONDS - 1
+        runtime.atomic_json(self.catalog, raw)
+        quota = self.quota.read_bytes()
+        self.assertFalse(self.probe()["from_cache"])
+        self.assertEqual(len(self.calls("model/list")), 4)
+        self.assertEqual(self.quota.read_bytes(), quota)
 
-        # Changing CODEX_HOME/config.toml invalidates cache automatically.
-        (self.codex_home / "config.toml").write_text('model = "gpt-test"\n', encoding="utf-8")
-        after_cfg = routing.probe(self.ws, codex_cmd=self.fake_cmd)
-        self.assertFalse(after_cfg["from_cache"])
-        self.assertGreater(self._rpc_count(), after_refresh_calls)
-
-        # Expiring cached_at triggers fresh RPC call.
-        cache_path = self.ws.state_dir / "model-catalog-cache.json"
-        raw = runtime.read_json(cache_path)
-        raw["cached_at"] = time.time() - 9999
-        runtime.atomic_json(cache_path, raw)
-        calls_before_expiry = self._rpc_count()
-        expired = routing.probe(self.ws, codex_cmd=self.fake_cmd)
-        self.assertFalse(expired["from_cache"])
-        self.assertGreater(self._rpc_count(), calls_before_expiry)
+    def test_model_only_probe_and_account_change_do_not_rewrite_catalog(self):
+        first = self.probe(include_rates=False)
+        self.assertIsNone(first["quota_status"])
+        self.assertEqual(self.calls("account/rateLimits/read"), [])
+        self.assertFalse(self.quota.exists())
+        catalog = self.catalog.read_bytes()
+        self.assertNotIn("rate_limits", runtime.read_json(self.catalog)["data"])
+        self.assertEqual(self.probe()["quota_status"]["level"], "ok")
+        self.mode(primary_used=100)
+        (self.codex_home / "auth.json").write_bytes(b"{}")
+        self.assertEqual(self.probe()["quota_status"]["level"], "critical")
+        self.assertEqual(self.catalog.read_bytes(), catalog)
+        self.assertEqual(len(self.calls("model/list")), 1)
+        self.assertEqual(len(self.calls("account/rateLimits/read")), 2)
+        self.assertTrue(self.probe()["from_cache"])
 
 
 if __name__ == "__main__":

@@ -7,81 +7,68 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import unittest
 from unittest import mock
 
-SCRIPTS = Path(__file__).resolve().parents[1] / "skills/agy-codex/scripts"
-sys.path.insert(0, str(SCRIPTS))
-import controller as sa
+from contextlib import redirect_stdout
+import io
+
+from support import OfflineCase, FAKE_APP
+from backends.codex_app_server import sample_thread
 import inbox
 import runtime
 import user_cli
 
-FAKE_APP = Path(__file__).with_name("fake_app_server.py").resolve()
-FAKE_EXEC = Path(__file__).with_name("fake_codex.py").resolve()
 
+class Slice1RuntimeTests(OfflineCase):
+    def test_live_consult_and_registration_use_the_run_owner_client(self):
+        ws = runtime.resolve_workspace(self.make_nongit())
+        self.mode(hold=True, hold_start_reply=True, sample_text="partial assessment")
+        clients, answers = [], []
+        tool = {"name": "read_snapshot", "description": "snapshot",
+                "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}}
 
-class Slice1RuntimeTests(unittest.TestCase):
-    def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="agy-s1-")).resolve()
-        self.addCleanup(lambda: sa.shutil.rmtree(self.tmp, ignore_errors=True))
-        self.state_root = self.tmp / "state-root"
-        self.mutex_root = self.tmp / "mutex-root"
-        self.global_cfg = self.tmp / "global-config.json"
-        self.fake_ctrl_dir = self.tmp / "fake-ctrl"
-        self.fake_ctrl_dir.mkdir(parents=True, exist_ok=True)
-        self.codex_home = self.tmp / "codex-home"
-        self.codex_home.mkdir(parents=True, exist_ok=True)
-        env = mock.patch.dict(os.environ, {
-            "AGY_CODEX_STATE_DIR": str(self.state_root),
-            "AGY_CODEX_CONFIG": str(self.global_cfg),
-            "AGY_FAKE_CONTROL_DIR": str(self.fake_ctrl_dir),
-            "CODEX_HOME": str(self.codex_home),
-        })
-        env.start()
-        self.addCleanup(env.stop)
-        mp = mock.patch.object(runtime, "_mutex_base", return_value=self.mutex_root)
-        mp.start()
-        self.addCleanup(mp.stop)
-        self.configure(backend="app-server")
+        def sync(state, event):
+            if event == "turn_bound":
+                result = sample_thread(clients[-1], state["thread_id"], state["active_turn_id"],
+                                       "progress?", allow_in_progress_turn=True)
+                answers.append(result)
+                inbox.publish(runtime.inbox_for(ws, state), "steer", "finish")
 
-    def configure(self, **data):
-        runtime.atomic_json(self.global_cfg, data)
+        state, _ = runtime.execute_run(ws, "start", sandbox="read-only", dynamic_tools=[tool],
+                                       on_client=clients.append, on_state_sync=sync,
+                                       on_request=lambda request: None, timeout=8,
+                                       codex_cmd=[sys.executable, str(FAKE_APP)])
+        self.assertEqual(state["status"], "completed", state.get("error"))
+        self.assertEqual(len(clients), 2)
+        self.assertIsNone(clients[-1])
+        self.assertIsNotNone(clients[0].p.poll())
+        self.assertEqual(self.calls("thread/start")[0]["params"]["dynamicTools"], [tool])
+        self.assertEqual(answers[0]["text"], "partial assessment")
+        self.assertEqual(answers[0]["sourceTurnId"], state["last_turn_id"])
+        self.assertEqual(len(self.calls("turn/start")), 1)
+        self.assertEqual(len(self.calls("initialize")), 1)
 
-    def mode(self, **data):
-        runtime.atomic_json(self.fake_ctrl_dir / "fake-app-control.json", data)
+    def test_resume_uses_native_model_reroute(self):
+        ws = runtime.resolve_workspace(self.make_nongit())
+        self.mode(rerouted_model="replacement")
+        args = dict(codex_cmd=[sys.executable, str(FAKE_APP)])
+        first, _ = runtime.execute_run(ws, "start", profile="audit", codex={"model": "original"}, **args)
+        self.assertEqual(first["reported_turn_model"], "replacement")
+        self.mode()
+        state, _ = runtime.execute_run(ws, "continue", resume="last", **args)
+        self.assertEqual(state["codex_requested"]["model"], "replacement")
+        self.assertEqual(state["provenance"]["model"], "inherited")
 
-    def calls(self, method=None):
-        p = self.fake_ctrl_dir / "fake-app-calls.jsonl"
-        if not p.exists():
-            return []
-        rows = [json.loads(line) for line in p.read_text(encoding="utf-8").splitlines() if line.strip()]
-        return [r for r in rows if r.get("method") == method] if method else rows
-
-    def make_nongit(self, name="项目 文档 A"):
-        d = self.tmp / name
-        d.mkdir(parents=True, exist_ok=True)
-        (d / "source.txt").write_text("hello source\n", encoding="utf-8")
-        return d
-
-    def make_git_repo(self, name="repo"):
-        d = self.tmp / name
-        d.mkdir(parents=True, exist_ok=True)
-        subprocess.run(["git", "init", str(d)], check=True, capture_output=True)
-        (d / "value.py").write_text("VALUE = 0\n", encoding="utf-8")
-        hooks = d / ".git" / "empty-hooks"
-        hooks.mkdir(exist_ok=True)
-        subprocess.run(["git", "-C", str(d), "add", "--", "."], check=True, capture_output=True)
-        subprocess.run(
-            ["git", "-C", str(d), "-c", "user.name=Test", "-c", "user.email=test@localhost",
-             "-c", "core.hooksPath=" + str(hooks), "-c", "commit.gpgsign=false",
-             "commit", "-m", "init"],
-            check=True, capture_output=True,
-        )
-        return d
+    def invoke(self, *args):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = user_cli.main(*args)
+        self.assertLessEqual(len(buf.getvalue().encode()), 4096)
+        json.loads(buf.getvalue())
+        return code
 
     def test_nongit_unicode_path_run_resume_and_token_filtering(self):
         doc_dir = self.make_nongit("文档 项目 01")
@@ -97,7 +84,7 @@ class Slice1RuntimeTests(unittest.TestCase):
         )
         self.assertEqual(first["status"], "completed", first)
         self.assertTrue(first["thread_id"])
-        self.assertEqual(first["usage"], {"input_tokens": 12, "cached_input_tokens": 2, "output_tokens": 8})
+        self.assertEqual(first["usage"]["observed_total"], {"input_tokens": 12, "cached_input_tokens": 2, "output_tokens": 8})
         # No hidden metadata inside the user's non-Git deliverable directory.
         self.assertEqual(sorted(p.name for p in doc_dir.iterdir()), ["source.txt", "value.py"])
         # No hot-path model/list discovery call on normal run!
@@ -116,7 +103,7 @@ class Slice1RuntimeTests(unittest.TestCase):
         self.assertEqual(second["thread_id"], first["thread_id"])
         self.assertEqual(second["continued_from"], first["run_id"])
         # Replayed prior turn usage must be filtered; only second turn delta counts.
-        self.assertEqual(second["usage"], {"input_tokens": 12, "cached_input_tokens": 2, "output_tokens": 8})
+        self.assertEqual(second["usage"]["observed_total"], {"input_tokens": 12, "cached_input_tokens": 2, "output_tokens": 8})
         resume_call = self.calls("thread/resume")[0]["params"]
         self.assertEqual(resume_call["threadId"], first["thread_id"])
         self.assertTrue(resume_call.get("excludeTurns"))
@@ -175,22 +162,6 @@ class Slice1RuntimeTests(unittest.TestCase):
             with runtime.acquire_writer_lease(ws_child, "RUN-CHILD-RO", sandbox="read-only"):
                 pass
 
-    def test_lightweight_write_blocked_by_active_strict_ticket_but_readonly_allowed(self):
-        repo = self.make_git_repo("strict-guard")
-        c = sa.Controller(repo, codex_cmd=[sys.executable, str(FAKE_APP)], timeout=15)
-        c.create({
-            "id": "STRICT-1", "title": "Active strict task", "goal": "Keep worktree reserved.",
-            "acceptance": ["Tests pass"], "allowed_paths": ["value.py"],
-            "test_commands": [["{python}", "-c", "print('ok')"]],
-        })
-        ws = runtime.resolve_workspace(repo)
-        with self.assertRaisesRegex(runtime.WorkflowError, "Strict Ticket"):
-            runtime.execute_run(ws, "Try bypassing strict.", codex_cmd=[sys.executable, str(FAKE_APP)], timeout=15)
-        # Read-only run is still permitted.
-        ro, _ = runtime.execute_run(ws, "Inspect only.", sandbox="read-only",
-                                    codex_cmd=[sys.executable, str(FAKE_APP)], timeout=15)
-        self.assertEqual(ro["status"], "completed")
-
     def test_live_inbox_steer_and_ambiguous_reconcile_on_lightweight_run(self):
         doc_dir = self.make_nongit("inbox-live")
         ws = runtime.resolve_workspace(doc_dir)
@@ -213,7 +184,7 @@ class Slice1RuntimeTests(unittest.TestCase):
                 break
             time.sleep(0.02)
         self.assertIsNotNone(active, "Lightweight run did not open live inbox window")
-        rc = user_cli.main(["--cwd", str(doc_dir), "inbox", "steer", "Adjust output style"])
+        rc = self.invoke(["--cwd", str(doc_dir), "inbox", "steer", "Adjust output style"])
         self.assertEqual(rc, 0)
         state, _ = fut.result(timeout=15)
         self.assertEqual(state["status"], "completed", state)
@@ -261,20 +232,20 @@ class Slice1RuntimeTests(unittest.TestCase):
         doc_dir = self.make_nongit("cli-e2e")
         with mock.patch.object(user_cli, "resolve_codex", return_value=[sys.executable, str(FAKE_APP)]), \
                 mock.patch.object(runtime, "resolve_codex", return_value=[sys.executable, str(FAKE_APP)]):
-            rc = user_cli.main([
+            rc = self.invoke([
                 "--cwd", str(doc_dir),
                 "run", "--quiet", "--json", "Quick lightweight edit.",
             ])
             self.assertEqual(rc, 0)
-            rc_resume = user_cli.main([
+            rc_resume = self.invoke([
                 "--cwd", str(doc_dir),
                 "run", "--quiet", "--json", "--resume", "last", "Follow-up edit.",
             ])
             self.assertEqual(rc_resume, 0)
-            rc_models = user_cli.main(["--cwd", str(doc_dir), "models", "--json"])
+            rc_models = self.invoke(["--cwd", str(doc_dir), "models", "--json"])
             self.assertEqual(rc_models, 0)
 
-        rc_status = user_cli.main(["--cwd", str(doc_dir), "status", "--json"])
+        rc_status = self.invoke(["--cwd", str(doc_dir), "status", "--json"])
         self.assertEqual(rc_status, 0)
         runs = runtime.list_runs(runtime.resolve_workspace(doc_dir))
         self.assertEqual(len(runs), 2)
@@ -287,10 +258,10 @@ class Slice1RuntimeTests(unittest.TestCase):
             if argv[0] == "codex-double":
                 return subprocess.CompletedProcess(argv, 0, "ChatGPT --json --output-last-message --output-schema\n", "")
             return real_run(argv, *args, **kwargs)
-        with mock.patch.object(sa.subprocess, "run", side_effect=fake_subproc), \
+        with mock.patch.object(subprocess, "run", side_effect=fake_subproc), \
                 mock.patch.object(user_cli, "resolve_codex", return_value=["codex-double"]), \
-                mock.patch.object(sa, "resolve_codex", return_value=["codex-double"]):
-            rc_doc = user_cli.main(["--cwd", str(doc_dir), "doctor", "--json"])
+                mock.patch("backends.codex_app_server.probe_windows_sandbox_readiness", return_value="ready"):
+            rc_doc = self.invoke(["--cwd", str(doc_dir), "doctor", "--codex", "codex-double", "--json"])
             self.assertEqual(rc_doc, 0)
 
     def test_external_thread_rejects_cross_workspace_and_exec_unverified(self):
@@ -364,12 +335,13 @@ class Slice1RuntimeTests(unittest.TestCase):
         reconciled = runtime.reconcile_run(ws, amb["run_id"], codex_cmd=[sys.executable, str(FAKE_APP)])
         self.assertEqual(reconciled["status"], "completed", reconciled)
         self.assertFalse(reconciled["turn_pending"])
+        self.assertFalse(self.calls("thread/resume"))
         # Must have fetched at least 2 pages using nextCursor.
         list_calls = self.calls("thread/turns/list")[before_list_calls:]
         self.assertGreaterEqual(len(list_calls), 2)
         self.assertEqual(list_calls[1]["params"].get("cursor"), "1")
 
-    def test_distinct_state_dirs_cannot_bypass_mutex_and_strict_validation_holds_overlap_lease(self):
+    def test_distinct_state_dirs_cannot_bypass_mutex_for_git_or_non_git(self):
         doc_dir = self.make_nongit("shared-mutex-dir")
         state_a = self.tmp / "state-A"
         state_b = self.tmp / "state-B"
@@ -384,56 +356,15 @@ class Slice1RuntimeTests(unittest.TestCase):
                 with runtime.acquire_writer_lease(ws_b, "RUN-STATE-B"):
                     pass
 
-        # Strict validation window must hold overlap lease against a non-Git parent directory writer.
         parent = self.make_nongit("parent-of-git")
         repo = self.make_git_repo("parent-of-git/nested-repo")
-        ready = repo / ".git" / "val-ready"
-        release = repo / ".git" / "val-release"
-        wait_cmd = (
-            "from pathlib import Path; import time; "
-            f"Path({str(ready)!r}).write_text('1'); "
-            "dl = time.monotonic() + 15\n"
-            f"while not Path({str(release)!r}).exists() and time.monotonic() < dl: time.sleep(0.02)\n"
-            f"assert Path({str(release)!r}).exists()"
-        )
-        c = sa.Controller(repo, codex_cmd=[sys.executable, str(FAKE_APP)], timeout=20)
-        c.create({
-            "id": "STRICT-VAL", "title": "Hold validation", "goal": "Verify lease during validation.",
-            "acceptance": ["Validation blocks overlapping parent write"], "allowed_paths": ["value.py"],
-            "test_commands": [["{python}", "-c", wait_cmd]],
-        })
         ws_parent = runtime.resolve_workspace(parent)
-        pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-        self.addCleanup(pool.shutdown, wait=True)
-        fut = pool.submit(c.run, "STRICT-VAL")
-        try:
-            dl = time.monotonic() + 12
-            while not ready.exists() and time.monotonic() < dl:
-                time.sleep(0.02)
-            self.assertTrue(ready.exists(), "Strict validation did not start")
+        with runtime.acquire_writer_lease(runtime.resolve_workspace(repo), "RUN-NESTED"):
             with self.assertRaisesRegex(runtime.WorkflowError, "Overlapping workspace"):
                 with runtime.acquire_writer_lease(ws_parent, "RUN-PARENT-RACE"):
                     pass
-        finally:
-            release.write_text("go", encoding="utf-8")
-        st = fut.result(timeout=20)
-        self.assertEqual(st["status"], "REVIEW", st)
-        # Once Strict run finishes and enters REVIEW, parent directory lease is free again.
         with runtime.acquire_writer_lease(ws_parent, "RUN-PARENT-AFTER"):
             pass
-
-    def test_unpublished_strict_plan_manifest_blocks_lightweight_write(self):
-        repo = self.make_git_repo("unpublished-plan-repo")
-        c = sa.Controller(repo, codex_cmd=[sys.executable, str(FAKE_APP)], timeout=15)
-        # Write a non-stopped plan manifest WITHOUT active-plan.json pointer.
-        runtime.atomic_json(c.root / "plans" / "PLAN-UNPUB" / "plan.json", {
-            "id": "PLAN-UNPUB", "title": "Unpublished", "stopped": False,
-            "tasks": [{"key": "T-01", "ticket_id": "PLAN-UNPUB-001", "task": {"title": "Step 1"}}],
-        })
-        ws = runtime.resolve_workspace(repo)
-        with self.assertRaisesRegex(runtime.WorkflowError, "unfinished Strict Plan"):
-            runtime.execute_run(ws, "Try write while unpublished plan exists.",
-                                codex_cmd=[sys.executable, str(FAKE_APP)], timeout=15)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,989 @@
+{
+  "rest": {
+    "sha256": "7dc1fe94bfce8ba3c77993ae7069962bfa159bfb4a46dd3f537998b120a5a274",
+    "raw": {
+      "item/agentMessage/delta": {
+        "count": 22458,
+        "bytes": 6013623
+      },
+      "item/commandExecution/outputDelta": {
+        "count": 7195,
+        "bytes": 2568126
+      },
+      "item/completed": {
+        "count": 198,
+        "bytes": 1501788
+      },
+      "item/started": {
+        "count": 198,
+        "bytes": 245256
+      },
+      "mcpServer/startupStatus/updated": {
+        "count": 15,
+        "bytes": 3985
+      },
+      "remoteControl/status/changed": {
+        "count": 1,
+        "bytes": 222
+      },
+      "skills/changed": {
+        "count": 1,
+        "bytes": 74
+      },
+      "thread/started": {
+        "count": 1,
+        "bytes": 1126
+      },
+      "thread/status/changed": {
+        "count": 2,
+        "bytes": 339
+      },
+      "thread/tokenUsage/updated": {
+        "count": 82,
+        "bytes": 46174
+      },
+      "turn/completed": {
+        "count": 1,
+        "bytes": 81818
+      },
+      "turn/started": {
+        "count": 1,
+        "bytes": 398
+      },
+      "warning": {
+        "count": 1,
+        "bytes": 376
+      }
+    },
+    "retained": 319,
+    "primary_thread_id": "t1",
+    "primary_usage": {
+      "input_tokens": 12522482,
+      "cached_input_tokens": 12290731,
+      "output_tokens": 48645
+    },
+    "status": "completed",
+    "soft_brake_accepted": false,
+    "workspace_delta_files": []
+  },
+  "next": {
+    "sha256": "924eeb0ede60d5fcc9d293f5fa3c2bcc9ada9cc1660e0dada8fd698d04f5ff07",
+    "raw": {
+      "item/agentMessage/delta": {
+        "count": 10485,
+        "bytes": 2803601
+      },
+      "item/commandExecution/outputDelta": {
+        "count": 81631,
+        "bytes": 24109106
+      },
+      "item/commandExecution/terminalInteraction": {
+        "count": 12,
+        "bytes": 3490
+      },
+      "item/completed": {
+        "count": 943,
+        "bytes": 4230509
+      },
+      "item/started": {
+        "count": 945,
+        "bytes": 1336212
+      },
+      "mcpServer/startupStatus/updated": {
+        "count": 43,
+        "bytes": 11385
+      },
+      "remoteControl/status/changed": {
+        "count": 1,
+        "bytes": 222
+      },
+      "skills/changed": {
+        "count": 1,
+        "bytes": 74
+      },
+      "thread/started": {
+        "count": 1,
+        "bytes": 1159
+      },
+      "thread/status/changed": {
+        "count": 31,
+        "bytes": 5202
+      },
+      "thread/tokenUsage/updated": {
+        "count": 454,
+        "bytes": 255219
+      },
+      "turn/completed": {
+        "count": 13,
+        "bytes": 29394
+      },
+      "turn/diff/updated": {
+        "count": 49,
+        "bytes": 1224034
+      },
+      "turn/started": {
+        "count": 13,
+        "bytes": 5174
+      },
+      "warning": {
+        "count": 6,
+        "bytes": 2256
+      }
+    },
+    "retained": 1891,
+    "primary_thread_id": "t2",
+    "primary_usage": {
+      "input_tokens": 26198379,
+      "cached_input_tokens": 25730498,
+      "output_tokens": 53345
+    },
+    "status": "completed",
+    "soft_brake_accepted": false,
+    "workspace_delta_files": []
+  },
+  "wave-a": {
+    "sha256": "1b2c8c27e139afdb68f3c01cf80946d934ab0afc72a9e6bd637bd84a45424582",
+    "raw": {
+      "item/agentMessage/delta": {
+        "count": 14582,
+        "bytes": 3900329
+      },
+      "item/commandExecution/outputDelta": {
+        "count": 114521,
+        "bytes": 34660701
+      },
+      "item/commandExecution/terminalInteraction": {
+        "count": 1,
+        "bytes": 291
+      },
+      "item/completed": {
+        "count": 2030,
+        "bytes": 19089636
+      },
+      "item/started": {
+        "count": 2040,
+        "bytes": 14129254
+      },
+      "mcpServer/startupStatus/updated": {
+        "count": 81,
+        "bytes": 21458
+      },
+      "remoteControl/status/changed": {
+        "count": 1,
+        "bytes": 222
+      },
+      "skills/changed": {
+        "count": 1,
+        "bytes": 74
+      },
+      "thread/started": {
+        "count": 1,
+        "bytes": 1165
+      },
+      "thread/status/changed": {
+        "count": 39,
+        "bytes": 6467
+      },
+      "thread/tokenUsage/updated": {
+        "count": 823,
+        "bytes": 463934
+      },
+      "turn/completed": {
+        "count": 11,
+        "bytes": 25731
+      },
+      "turn/diff/updated": {
+        "count": 51,
+        "bytes": 52511352
+      },
+      "turn/started": {
+        "count": 11,
+        "bytes": 4378
+      },
+      "warning": {
+        "count": 11,
+        "bytes": 4136
+      }
+    },
+    "retained": 3818,
+    "primary_thread_id": "t8",
+    "primary_usage": {
+      "input_tokens": 40980194,
+      "cached_input_tokens": 40586879,
+      "output_tokens": 88797
+    },
+    "status": "completed",
+    "soft_brake_accepted": true,
+    "workspace_delta_files": [
+      "f824",
+      "f825",
+      "f826",
+      "f20",
+      "f827",
+      "f811",
+      "f812",
+      "f828",
+      "f829",
+      "f830",
+      "f831",
+      "f832",
+      "f833",
+      "f834",
+      "f835",
+      "f836",
+      "f837",
+      "f838",
+      "f839",
+      "f806",
+      "f807",
+      "f840",
+      "f841",
+      "f842",
+      "f805",
+      "f843",
+      "f844",
+      "f819",
+      "f845",
+      "f846",
+      "f847",
+      "f848",
+      "f849",
+      "f850",
+      "f851",
+      "f815",
+      "f816",
+      "f813",
+      "f852",
+      "f853",
+      "f622",
+      "f854",
+      "f855",
+      "f856",
+      "f857",
+      "f858",
+      "f859",
+      "f860",
+      "f861",
+      "f862",
+      "f863",
+      "f817",
+      "f11",
+      "f864",
+      "f865",
+      "f866",
+      "f867",
+      "f808",
+      "f868",
+      "f621",
+      "f869",
+      "f870",
+      "f871",
+      "f872",
+      "f873",
+      "f874",
+      "f875",
+      "f876",
+      "f877",
+      "f878",
+      "f12",
+      "f7",
+      "f879",
+      "f880",
+      "f881",
+      "f10",
+      "f882",
+      "f883",
+      "f884",
+      "f814",
+      "f885",
+      "f886",
+      "f887",
+      "f809",
+      "f888",
+      "f889",
+      "f890",
+      "f891",
+      "f892",
+      "f820",
+      "f810",
+      "f893",
+      "f894",
+      "f895",
+      "f896",
+      "f897",
+      "f898",
+      "f899",
+      "f900",
+      "f901",
+      "f902",
+      "f903",
+      "f904",
+      "f905",
+      "f906",
+      "f907",
+      "f908",
+      "f909",
+      "f910",
+      "f911",
+      "f912",
+      "f913",
+      "f914",
+      "f915",
+      "f916",
+      "f917",
+      "f918",
+      "f919",
+      "f920",
+      "f921",
+      "f922",
+      "f923",
+      "f924",
+      "f925",
+      "f926",
+      "f927",
+      "f928",
+      "f929",
+      "f930",
+      "f931",
+      "f932",
+      "f933",
+      "f934",
+      "f935",
+      "f936",
+      "f937",
+      "f938",
+      "f939",
+      "f940",
+      "f941",
+      "f942",
+      "f943",
+      "f944",
+      "f945",
+      "f946",
+      "f947",
+      "f948",
+      "f949",
+      "f950",
+      "f951",
+      "f952",
+      "f953",
+      "f954",
+      "f955",
+      "f956",
+      "f957",
+      "f958",
+      "f959",
+      "f960",
+      "f961",
+      "f962",
+      "f963",
+      "f964",
+      "f965",
+      "f966",
+      "f967",
+      "f968",
+      "f969",
+      "f970",
+      "f971",
+      "f818",
+      "f14"
+    ]
+  },
+  "wave-b": {
+    "sha256": "89f04e8470a19b6a8d230bcdc0928a0c877b676791ebc9243f7133a6379bc47d",
+    "raw": {
+      "item/agentMessage/delta": {
+        "count": 15386,
+        "bytes": 4116414
+      },
+      "item/commandExecution/outputDelta": {
+        "count": 132269,
+        "bytes": 40015233
+      },
+      "item/commandExecution/terminalInteraction": {
+        "count": 7,
+        "bytes": 2049
+      },
+      "item/completed": {
+        "count": 2777,
+        "bytes": 12347044
+      },
+      "item/started": {
+        "count": 2798,
+        "bytes": 4981100
+      },
+      "mcpServer/startupStatus/updated": {
+        "count": 67,
+        "bytes": 17768
+      },
+      "remoteControl/status/changed": {
+        "count": 1,
+        "bytes": 222
+      },
+      "skills/changed": {
+        "count": 1,
+        "bytes": 74
+      },
+      "thread/started": {
+        "count": 1,
+        "bytes": 1165
+      },
+      "thread/status/changed": {
+        "count": 30,
+        "bytes": 4979
+      },
+      "thread/tokenUsage/updated": {
+        "count": 1064,
+        "bytes": 601522
+      },
+      "turn/completed": {
+        "count": 9,
+        "bytes": 16609
+      },
+      "turn/diff/updated": {
+        "count": 347,
+        "bytes": 91607387
+      },
+      "turn/started": {
+        "count": 9,
+        "bytes": 3582
+      },
+      "warning": {
+        "count": 9,
+        "bytes": 3384
+      }
+    },
+    "retained": 4999,
+    "primary_thread_id": "t19",
+    "primary_usage": {
+      "input_tokens": 55902717,
+      "cached_input_tokens": 55180753,
+      "output_tokens": 83928
+    },
+    "status": "completed",
+    "soft_brake_accepted": true,
+    "workspace_delta_files": [
+      "f238",
+      "f66",
+      "f49",
+      "f31",
+      "f32",
+      "f33",
+      "f34",
+      "f36",
+      "f20",
+      "f248",
+      "f67",
+      "f65",
+      "f231",
+      "f17",
+      "f22",
+      "f242",
+      "f251",
+      "f11",
+      "f45",
+      "f35",
+      "f56",
+      "f13",
+      "f57",
+      "f68",
+      "f47",
+      "f162",
+      "f193",
+      "f6",
+      "f29",
+      "f237",
+      "f5",
+      "f8",
+      "f23",
+      "f157",
+      "f252",
+      "f7",
+      "f158",
+      "f75",
+      "f89",
+      "f145",
+      "f46",
+      "f39",
+      "f58",
+      "f30",
+      "f81",
+      "f206",
+      "f50",
+      "f62",
+      "f10",
+      "f176",
+      "f18",
+      "f216",
+      "f215",
+      "f219",
+      "f208",
+      "f209",
+      "f165",
+      "f167",
+      "f63",
+      "f187",
+      "f77",
+      "f169",
+      "f151",
+      "f150",
+      "f161",
+      "f147",
+      "f28",
+      "f214",
+      "f189",
+      "f12",
+      "f88",
+      "f191",
+      "f90",
+      "f52",
+      "f59",
+      "f178",
+      "f152",
+      "f93",
+      "f70",
+      "f78",
+      "f168",
+      "f109",
+      "f92",
+      "f213",
+      "f71",
+      "f180",
+      "f190",
+      "f19",
+      "f27",
+      "f38",
+      "f183",
+      "f2",
+      "f153",
+      "f60",
+      "f48",
+      "f154",
+      "f73",
+      "f175",
+      "f61",
+      "f42",
+      "f173",
+      "f172",
+      "f74",
+      "f177",
+      "f15",
+      "f16",
+      "f179",
+      "f91",
+      "f194",
+      "f43",
+      "f94",
+      "f95",
+      "f3",
+      "f4",
+      "f182",
+      "f24",
+      "f25",
+      "f166",
+      "f85",
+      "f207",
+      "f184",
+      "f76",
+      "f84",
+      "f1",
+      "f160",
+      "f164",
+      "f188",
+      "f186",
+      "f181",
+      "f171",
+      "f87",
+      "f159",
+      "f196",
+      "f170",
+      "f110",
+      "f146",
+      "f86",
+      "f79",
+      "f55",
+      "f69",
+      "f80",
+      "f155",
+      "f253",
+      "f254",
+      "f255",
+      "f256",
+      "f257",
+      "f258",
+      "f156",
+      "f249",
+      "f259",
+      "f260",
+      "f261",
+      "f262",
+      "f263",
+      "f264",
+      "f265",
+      "f64"
+    ]
+  },
+  "wave-c": {
+    "sha256": "d558e22edc454db3c7623f01ce3bc7dd3a1794bd186885052fc81f59cda68a9a",
+    "raw": {
+      "error": {
+        "count": 1,
+        "bytes": 814
+      },
+      "item/agentMessage/delta": {
+        "count": 9648,
+        "bytes": 2580024
+      },
+      "item/commandExecution/outputDelta": {
+        "count": 103289,
+        "bytes": 29861016
+      },
+      "item/commandExecution/terminalInteraction": {
+        "count": 3,
+        "bytes": 873
+      },
+      "item/completed": {
+        "count": 1291,
+        "bytes": 4690514
+      },
+      "item/started": {
+        "count": 1296,
+        "bytes": 1683693
+      },
+      "mcpServer/startupStatus/updated": {
+        "count": 55,
+        "bytes": 14558
+      },
+      "remoteControl/status/changed": {
+        "count": 1,
+        "bytes": 222
+      },
+      "skills/changed": {
+        "count": 1,
+        "bytes": 74
+      },
+      "thread/started": {
+        "count": 1,
+        "bytes": 1165
+      },
+      "thread/status/changed": {
+        "count": 30,
+        "bytes": 4980
+      },
+      "thread/tokenUsage/updated": {
+        "count": 637,
+        "bytes": 358131
+      },
+      "turn/completed": {
+        "count": 8,
+        "bytes": 15223
+      },
+      "turn/diff/updated": {
+        "count": 92,
+        "bytes": 3306636
+      },
+      "turn/started": {
+        "count": 8,
+        "bytes": 3184
+      },
+      "warning": {
+        "count": 8,
+        "bytes": 3008
+      }
+    },
+    "retained": 2522,
+    "primary_thread_id": "t28",
+    "primary_usage": {
+      "input_tokens": 38866538,
+      "cached_input_tokens": 38530993,
+      "output_tokens": 68673
+    },
+    "status": "failed",
+    "soft_brake_accepted": false,
+    "workspace_delta_files": [
+      "f50",
+      "f64",
+      "f65",
+      "f66",
+      "f67",
+      "f68",
+      "f69",
+      "f43",
+      "f44",
+      "f70",
+      "f45",
+      "f52",
+      "f71",
+      "f72",
+      "f73",
+      "f74",
+      "f75",
+      "f76",
+      "f77",
+      "f78",
+      "f53",
+      "f79",
+      "f9",
+      "f10",
+      "f8",
+      "f59",
+      "f11",
+      "f15",
+      "f41",
+      "f80",
+      "f21",
+      "f34",
+      "f28",
+      "f49",
+      "f27",
+      "f39",
+      "f55",
+      "f63",
+      "f29",
+      "f23",
+      "f24",
+      "f4",
+      "f30",
+      "f16",
+      "f17",
+      "f12",
+      "f19",
+      "f7",
+      "f1",
+      "f35",
+      "f25",
+      "f42",
+      "f38",
+      "f54",
+      "f33",
+      "f36",
+      "f5",
+      "f31",
+      "f32",
+      "f56",
+      "f57",
+      "f13",
+      "f14",
+      "f40",
+      "f6",
+      "f58",
+      "f37",
+      "f18",
+      "f26",
+      "f81",
+      "f82",
+      "f46",
+      "f47",
+      "f48",
+      "f61",
+      "f62",
+      "f51",
+      "f20",
+      "f3",
+      "f2",
+      "f60",
+      "f22"
+    ]
+  },
+  "vision-1": {
+    "sha256": "1a060c21aa2e140537f9c72bf7f7a4e023f244d1449dc60df1c38968b1e65e33",
+    "raw": {
+      "item/agentMessage/delta": {
+        "count": 13802,
+        "bytes": 3700145
+      },
+      "item/commandExecution/outputDelta": {
+        "count": 12480,
+        "bytes": 3789428
+      },
+      "item/completed": {
+        "count": 87,
+        "bytes": 780939
+      },
+      "item/started": {
+        "count": 87,
+        "bytes": 109966
+      },
+      "mcpServer/startupStatus/updated": {
+        "count": 13,
+        "bytes": 3450
+      },
+      "remoteControl/status/changed": {
+        "count": 1,
+        "bytes": 222
+      },
+      "skills/changed": {
+        "count": 1,
+        "bytes": 74
+      },
+      "thread/started": {
+        "count": 1,
+        "bytes": 1165
+      },
+      "thread/status/changed": {
+        "count": 2,
+        "bytes": 339
+      },
+      "thread/tokenUsage/updated": {
+        "count": 36,
+        "bytes": 20095
+      },
+      "turn/completed": {
+        "count": 1,
+        "bytes": 55592
+      },
+      "turn/started": {
+        "count": 1,
+        "bytes": 398
+      },
+      "warning": {
+        "count": 1,
+        "bytes": 376
+      }
+    },
+    "retained": 155,
+    "primary_thread_id": "t36",
+    "primary_usage": {
+      "input_tokens": 2910545,
+      "cached_input_tokens": 2788508,
+      "output_tokens": 22444
+    },
+    "status": "completed",
+    "soft_brake_accepted": false,
+    "workspace_delta_files": []
+  },
+  "vision-2": {
+    "sha256": "ccefd30945f768060280018d8bcb5bde5dfa91af9c48f1dff114745fa0fa86d2",
+    "raw": {
+      "item/agentMessage/delta": {
+        "count": 10353,
+        "bytes": 2775792
+      },
+      "item/commandExecution/outputDelta": {
+        "count": 5979,
+        "bytes": 1739465
+      },
+      "item/completed": {
+        "count": 67,
+        "bytes": 319394
+      },
+      "item/started": {
+        "count": 67,
+        "bytes": 92436
+      },
+      "mcpServer/startupStatus/updated": {
+        "count": 13,
+        "bytes": 3450
+      },
+      "remoteControl/status/changed": {
+        "count": 1,
+        "bytes": 222
+      },
+      "skills/changed": {
+        "count": 1,
+        "bytes": 74
+      },
+      "thread/goal/cleared": {
+        "count": 1,
+        "bytes": 129
+      },
+      "thread/status/changed": {
+        "count": 3,
+        "bytes": 498
+      },
+      "thread/tokenUsage/updated": {
+        "count": 28,
+        "bytes": 15824
+      },
+      "turn/completed": {
+        "count": 1,
+        "bytes": 42054
+      },
+      "turn/started": {
+        "count": 1,
+        "bytes": 398
+      },
+      "warning": {
+        "count": 1,
+        "bytes": 376
+      }
+    },
+    "retained": 124,
+    "primary_thread_id": "t36",
+    "primary_usage": {
+      "input_tokens": 4482710,
+      "cached_input_tokens": 4412521,
+      "output_tokens": 18291
+    },
+    "status": "completed",
+    "soft_brake_accepted": false,
+    "workspace_delta_files": []
+  },
+  "vision-3": {
+    "sha256": "bcfe9c7fb7c660f01ef6f47b3e43f550914f6f89036af5e908a243fc9728306c",
+    "raw": {
+      "item/agentMessage/delta": {
+        "count": 8184,
+        "bytes": 2191045
+      },
+      "item/commandExecution/outputDelta": {
+        "count": 6170,
+        "bytes": 1792203
+      },
+      "item/completed": {
+        "count": 50,
+        "bytes": 296576
+      },
+      "item/started": {
+        "count": 50,
+        "bytes": 82444
+      },
+      "mcpServer/startupStatus/updated": {
+        "count": 13,
+        "bytes": 3450
+      },
+      "remoteControl/status/changed": {
+        "count": 1,
+        "bytes": 222
+      },
+      "skills/changed": {
+        "count": 1,
+        "bytes": 74
+      },
+      "thread/goal/cleared": {
+        "count": 1,
+        "bytes": 129
+      },
+      "thread/status/changed": {
+        "count": 3,
+        "bytes": 498
+      },
+      "thread/tokenUsage/updated": {
+        "count": 22,
+        "bytes": 12462
+      },
+      "turn/completed": {
+        "count": 1,
+        "bytes": 30334
+      },
+      "turn/started": {
+        "count": 1,
+        "bytes": 398
+      },
+      "warning": {
+        "count": 1,
+        "bytes": 376
+      }
+    },
+    "retained": 104,
+    "primary_thread_id": "t36",
+    "primary_usage": {
+      "input_tokens": 4716753,
+      "cached_input_tokens": 4662644,
+      "output_tokens": 14648
+    },
+    "status": "completed",
+    "soft_brake_accepted": false,
+    "workspace_delta_files": []
+  }
+}

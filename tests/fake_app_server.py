@@ -1,239 +1,488 @@
-"""Offline v2 stdio protocol double; no external calls."""
+"""Offline Codex 0.180 stdio peer. No model, network or command execution.
+
+Set AGY_FAKE_CONTROL_DIR to a disposable directory. fake-app-control.json is
+read once per launch, fake-app-calls.jsonl records incoming frames (including
+reverse replies), fake-app-thread.json holds persisted threads, latest first.
+
+Flags: reject_capabilities, init_error, approval, ambiguous, not_loaded,
+replay_previous_usage, swarm (child finishes first with matching turn ID),
+child_failed, sparse_quota, commentary_only, unphased, isolated_unsupported,
+isolated_nested, review_invalid_calls, compact_failed. Set reported_effort,
+final_text, command_result, sample_text, queue_data or quota_updates for custom
+results. context_window defaults to 475000. On each model
+turn, main and child input/cached/output increments are 12/2/8 and 7/1/3.
+hold waits for steer/interrupt, optionally hold_all, hold_start_reply,
+held_activity=command|usage|reasoning, silent_noise or finish_after (seconds).
+"""
 import json
 import os
 from pathlib import Path
 import sys
-import time
+import threading
 import uuid
+
+
+TOOLS = ("read_requirement", "read_diff", "read_snapshot", "read_test_evidence")
+
+
+def uid():
+    return str(uuid.uuid4())
+
+
+def emit(**frame):
+    print(json.dumps(frame), flush=True)
+
+
+def reply(rid, result):
+    emit(id=rid, result=result)
+
+
+def error(rid, message, code=-32600):
+    emit(id=rid, error={"code": code, "message": message})
+
+
+def read(path):
+    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+
+
+def usage(count, child=False):
+    inputs, cached, outputs = (7, 1, 3) if child else (12, 2, 8)
+    return {"inputTokens": inputs * count, "cachedInputTokens": cached * count,
+            "outputTokens": outputs * count, "reasoningOutputTokens": 0,
+            "totalTokens": (inputs + outputs) * count}
+
+
+def valid_input(params):
+    items = params.get("input")
+    if not isinstance(items, list):
+        return False
+    for item in items:
+        if item.get("type") == "localImage" and not (
+                isinstance(item.get("path"), str) and Path(item["path"]).is_file()):
+            return False
+    tool = params.get("toolOutput")
+    if tool is None:
+        return bool(items)
+    return (isinstance(tool.get("name"), str) and "output" in tool
+            and isinstance(tool.get("retain", True), bool))
+
+
+class Server:
+    def __init__(self, root):
+        self.mode = read(root / "fake-app-control.json")
+        self.path = root / "fake-app-thread.json"
+        current = read(self.path)
+        self.threads = current.pop("others", {})
+        if current:
+            self.threads[current["id"]] = current
+        self.loaded = set()
+        self.opt_out = set()
+        self.active = {}
+        self.pending = {}
+        self.lock = threading.Lock()
+
+    def save(self, thread):
+        if thread.get("ephemeral"):
+            return
+        # Keep the original single-thread fixture fields available at the top level.
+        others = {k: t for k, t in self.threads.items() if t is not thread and not t.get("ephemeral")}
+        tmp = self.path.with_suffix(f".{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(dict(thread, others=others)), encoding="utf-8")
+        tmp.replace(self.path)
+
+    def notify(self, method, **params):
+        if method not in self.opt_out:
+            emit(method=method, params=params)
+
+    def view(self, thread, include=True):
+        tid = thread["id"]
+        cold = self.mode.get("not_loaded") and tid not in self.loaded
+        status = "active" if tid in self.active else "notLoaded" if cold else "idle"
+        result = {"id": tid, "cwd": self.mode.get("thread_cwd") or thread["cwd"],
+                  "modelProvider": self.mode.get("provider", thread.get("provider", "openai")),
+                  "ephemeral": thread.get("ephemeral", False), "status": {"type": status}}
+        if thread.get("parentThreadId"):
+            result["parentThreadId"] = thread["parentThreadId"]
+        if include:
+            result["turns"] = thread["turns"]
+        return result
+
+    def open_thread(self, method, rid, p, source):
+        mode = self.mode
+        isolated = p.get("isolatedDynamicTools") is True
+        if isolated:
+            if mode.get("isolated_unsupported"):
+                return error(rid, "unsupported isolatedDynamicTools", -32602)
+            if not (p.get("ephemeral") is True and p.get("environments") == []
+                    and p.get("baseInstructions") and p.get("developerInstructions") and p.get("dynamicTools")):
+                return error(rid, "incomplete isolation parameters", -32602)
+        if method == "thread/resume":
+            thread = source
+        else:
+            turns = []
+            if method == "thread/fork":
+                if source.get("ephemeral") or (p.get("ephemeral") and not p.get("excludeTurns")):
+                    return error(rid, "invalid ephemeral fork")
+                turns = source["turns"].copy()
+                through, before = p.get("lastTurnId"), p.get("beforeTurnId")
+                if through and before:
+                    return error(rid, "conflicting boundaries", -32602)
+                if through or before:
+                    ids = [t["id"] for t in turns]
+                    if (through or before) not in ids:
+                        return error(rid, "unknown fork boundary")
+                    turns = turns[ids.index(through or before) + int(bool(before)):]
+            thread = {"id": uid(), "cwd": p.get("cwd", source.get("cwd", str(Path.cwd()))),
+                      "provider": mode.get("provider", p.get("modelProvider", source.get("provider", "openai"))),
+                      "sandbox": source.get("sandbox", "workspace-write"), "turns": turns,
+                      "ephemeral": p.get("ephemeral", False), "isolated": isolated, "count": 0}
+            self.threads[thread["id"]] = thread
+        if "sandbox" in p:
+            thread["sandbox"] = p["sandbox"]
+        self.loaded.add(thread["id"])
+        self.save(thread)
+        view = self.view(thread, not p.get("excludeTurns"))
+        result = {"thread": view, "model": p.get("model", mode.get("default_model", "fixture-model")),
+                  "modelProvider": view["modelProvider"], "reasoningEffort": "low",
+                  "cwd": view["cwd"], "approvalPolicy": "never", "approvalsReviewer": "user",
+                  "sandbox": {"type": "readOnly" if thread.get("sandbox") == "read-only" else "workspaceWrite"}}
+        if isolated and mode.get("isolated_nested"):
+            view["isolatedDynamicTools"] = True  # Deliberate malformed handshake.
+        else:
+            result["isolatedDynamicTools"] = isolated
+        reply(rid, result)
+
+    def report_usage(self, thread_id, turn_id, count, *, child=False):
+        data = {"total": usage(count, child), "last": usage(1, child),
+                "modelContextWindow": 8192 if child else self.mode.get("context_window", 475000)}
+        # Duplicate totals on the wire exercise de-duplication on each thread.
+        for _ in range(2):
+            self.notify("thread/tokenUsage/updated", threadId=thread_id, turnId=turn_id, tokenUsage=data)
+
+    def swarm(self, parent, turn):
+        child = uid()
+        self.notify("item/completed", threadId=parent, turnId=turn, item={
+            "type": "collabAgentToolCall", "id": uid(), "tool": "spawnAgent", "status": "completed",
+            "senderThreadId": parent, "receiverThreadIds": [child],
+            "agentsStates": {child: {"status": "pendingInit"}}, "model": "worker", "reasoningEffort": "medium"})
+        self.notify("turn/started", threadId=child, turn={"id": turn, "status": "inProgress"})
+        failed = self.mode.get("child_failed")
+        status = "failed" if failed else "completed"
+        # The same item ID on two different threads must count as two commands.
+        for tid in (parent, child):
+            item = {"id": "cmd-" + turn, "type": "commandExecution", "command": "python -m unittest"}
+            self.notify("item/started", threadId=tid, turnId=turn, item=dict(item, status="inProgress"))
+            self.notify("item/commandExecution/outputDelta", threadId=tid, turnId=turn,
+                        itemId=item["id"], delta="fixture output tail")
+            self.notify("item/completed", threadId=tid, turnId=turn,
+                        item=dict(item, status=status if tid == child else "completed",
+                                  exitCode=1 if tid == child and failed else 0, durationMs=23))
+        self.notify("turn/diff/updated", threadId=parent, turnId=turn, diff="fixture diff")
+        self.notify("item/completed", threadId=child, turnId=turn, item={
+            "type": "fileChange", "id": uid(), "status": "completed",
+            "changes": [{"path": ".tmp/child.txt", "kind": {"type": "add"}, "diff": ""}]})
+        self.report_usage(child, turn, 1, child=True)
+        self.notify("turn/completed", threadId=child, turn={
+            "id": turn, "status": status, "error": {"message": "child failed"} if failed else None,
+            "items": [{"type": "agentMessage", "id": uid(), "phase": "final_answer", "text": "child only"}]})
+
+    def schedule(self, thread, seconds):
+        turn = self.active[thread["id"]]
+
+        def complete():
+            with self.lock:
+                if self.active.get(thread["id"]) is turn:
+                    self.finish(thread)
+
+        timer = threading.Timer(seconds, complete)
+        timer.daemon = True
+        timer.start()
+
+    def reverse_requests(self, thread, ids):
+        if thread.get("isolated"):
+            requests = [(name, ids["threadId"], {}, True) for name in TOOLS]
+            if self.mode.get("review_invalid_calls"):
+                requests.extend([("write_file", ids["threadId"], {}, False),
+                                 ("read_diff", ids["threadId"], {"path": "other"}, False),
+                                 ("read_snapshot", "other-thread", {}, False)])
+            for name, target, args, allowed in requests:
+                key = uid()
+                self.pending[key] = (thread, allowed)
+                emit(id=key, method="item/tool/call", params={"threadId": target, "turnId": ids["turnId"],
+                     "callId": key, "tool": name, "arguments": args})
+        else:
+            self.pending["server-approval"] = (thread, None)
+            emit(id="server-approval", method="item/commandExecution/requestApproval",
+                 params=dict(ids, itemId="approval", command="test"))
+
+    def receive_reply(self, msg):
+        thread, expected = self.pending.pop(msg["id"])
+        result = msg.get("result", {})
+        if expected is None:
+            ok = result == {"decision": "decline"}
+        else:
+            ok = result.get("success") is expected and (
+                ("contentItems" in result or "structuredContent" in result) if expected else "errorMessage" in result)
+        if not ok:
+            raise ValueError(f"unexpected reverse response for {msg['id']}")
+        if not any(t is thread for t, _ in self.pending.values()):
+            self.finish(thread)
+
+    def begin(self, thread, rid, p, compact=False):
+        mode = self.mode
+        tid = thread["id"]
+        if tid in self.active:
+            return error(rid, "thread already has an active turn")
+        if not compact and not valid_input(p):
+            return error(rid, "invalid input or toolOutput", -32602)
+        if not compact and mode.get("reject_turn"):
+            return error(rid, "invalid turn parameters", -32602)
+        if not compact and mode.get("silent_start"):
+            return
+        turn = {"id": uid(), "status": "inProgress", "items": [], "error": None}
+        ids = {"threadId": tid, "turnId": turn["id"]}
+        self.active[tid] = {"turn": turn, "params": p, "compact": compact}
+        if compact:
+            reply(rid, {})
+            self.notify("turn/started", threadId=tid, turn=turn)
+            self.schedule(thread, mode.get("compact_delay", 0.03))
+            return
+        count = thread.setdefault("count", len(thread["turns"]))
+        if mode.get("replay_previous_usage") and thread["turns"]:
+            self.report_usage(tid, thread["turns"][0]["id"], count)
+        self.notify("turn/started", threadId=tid, turn=turn)
+        if mode.get("rerouted_model"):
+            self.notify("model/rerouted", **ids, fromModel=p.get("model"), toModel=mode["rerouted_model"],
+                        reason="fixture")
+        if mode.get("swarm"):
+            self.swarm(tid, turn["id"])
+        if mode.get("sparse_quota"):
+            self.notify("account/rateLimits/updated", rateLimits={"primary": {"usedPercent": 91}})
+            self.notify("account/rateLimits/updated", rateLimits={
+                "primary": None, "planType": None, "secondary": {"usedPercent": 32}})
+        for update in mode.get("quota_updates", []):
+            self.notify("account/rateLimits/updated", **update)
+        if mode.get("hold") and (not thread["turns"] or mode.get("hold_all")):
+            if mode.get("hold_start_reply"):
+                self.active[tid]["pending_start"] = rid
+            else:
+                reply(rid, {"turn": turn})
+            if mode.get("silent_noise"):
+                self.notify("item/agentMessage/delta", **ids, delta="")
+                self.notify("item/completed", **ids, item={"type": "userMessage"})
+                self.notify("thread/tokenUsage/updated", **ids, tokenUsage={})
+            activity = mode.get("held_activity")
+            if activity == "reasoning":
+                self.notify("item/reasoning/summaryTextDelta", **ids, delta="Planning the changes")
+            elif activity == "command":
+                self.notify("item/started", **ids, item={"type": "commandExecution", "id": "cmd", "command": "long test"})
+            elif activity == "usage":
+                self.report_usage(tid, turn["id"], count + 1)
+            if mode.get("finish_after"):
+                self.schedule(thread, mode["finish_after"])
+            return
+        self.report_usage(tid, turn["id"], count + 1)
+        self.active[tid]["usage_sent"] = True
+        if mode.get("ambiguous"):
+            self.finish(thread, ambiguous=True)
+            return error(rid, "ambiguous submission", -32603)
+        if mode.get("approval") and not thread.get("isolated"):
+            self.active[tid]["pending_start"] = rid
+            return self.reverse_requests(thread, ids)
+        reply(rid, {"turn": turn})
+        if thread.get("isolated"):
+            self.reverse_requests(thread, ids)
+        else:
+            self.finish(thread)
+
+    def finish(self, thread, *, interrupted=False, ambiguous=False):
+        mode, tid = self.mode, thread["id"]
+        active = self.active.pop(tid)
+        turn, p = active["turn"], active["params"]
+        ids = {"threadId": tid, "turnId": turn["id"]}
+        if "pending_start" in active:
+            reply(active["pending_start"], {"turn": turn})
+        if active["compact"]:
+            turn["items"] = [{"id": uid(), "type": "contextCompaction"}]
+            failure = {"message": "fixture compaction failed"} if mode.get("compact_failed") else None
+        else:
+            thread["count"] += 1
+            if not active.get("usage_sent"):
+                self.report_usage(tid, turn["id"], thread["count"])
+            failure = mode.get("terminal_error")
+            if mode.get("fail_on_turn") not in (None, thread["count"]):
+                failure = None
+            if mode.get("reported_effort"):
+                turn["effort"] = mode["reported_effort"]
+            if not interrupted:
+                read_only = (thread.get("sandbox") == "read-only"
+                             or p.get("sandboxPolicy", {}).get("type") == "readOnly")
+                if not read_only:
+                    self.edit_files(thread["count"])
+                if failure and mode.get("failure_delta"):
+                    self.notify("item/agentMessage/delta", **ids, delta=mode["failure_delta"])
+                if not failure:
+                    report = {"outcome": "done", "summary": "Fixture implementation",
+                              "changes": [] if read_only else ["value.py"], "checks": [], "issue": None}
+                    message = {"id": uid(), "type": "agentMessage", "phase": "final_answer",
+                               "text": mode.get("final_text", json.dumps(report))}
+                    if mode.get("commentary_only"):
+                        message.update(phase="commentary", text="Still working")
+                    elif mode.get("unphased"):
+                        message.pop("phase")
+                    turn["items"].append(message)
+                if not read_only and not ambiguous:
+                    path = str(Path.cwd() / "value.py") if mode.get("absolute_event_path") else "value.py"
+                    self.notify("item/completed", **ids, item={"type": "fileChange", "status": "completed",
+                                "id": uid(), "changes": [{"path": path, "kind": {"type": "update"}, "diff": ""}]})
+        turn.update(status="interrupted" if interrupted else "failed" if failure else "completed", error=failure)
+        thread["turns"].insert(0, turn)
+        self.save(thread)
+        if not ambiguous:
+            for item in turn["items"]:
+                self.notify("item/completed", **ids, item=item)
+            self.notify("turn/completed", threadId=tid, turn=turn)
+
+    def edit_files(self, count):
+        edits = {"value.py": f"VALUE = {count}\n", **self.mode.get("script_edits", {})}
+        for name, value in edits.items():
+            path = (Path.cwd() / name).resolve()
+            relative = path.relative_to(Path.cwd().resolve())
+            if any(part.lower() == ".git" for part in relative.parts):
+                raise ValueError("invalid fixture edit")
+            if value is None:
+                path.unlink()
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(value, encoding="utf-8", newline="\n")
+
+    def live_action(self, thread, method, rid, p):
+        active = self.active.get(thread["id"])
+        steer = method == "turn/steer"
+        expected = p.get("expectedTurnId" if steer else "turnId")
+        stale = "no active turn to steer" if steer else "no active turn"
+        if not active or active["turn"]["id"] != expected:
+            return error(rid, stale)
+        if active["compact"]:
+            return error(rid, "compaction in progress")
+        if steer and not valid_input(p):
+            return error(rid, "invalid input", -32602)
+        if "pending_start" in active:
+            reply(active.pop("pending_start"), {"turn": active["turn"]})
+        if steer and self.mode.get("disconnect_after_completion"):
+            self.finish(thread)
+            raise SystemExit(0)
+        if not steer and self.mode.get("unconfirmed_interrupt"):
+            reply(rid, {})
+            if self.mode.get("disconnect_after_interrupt_ack"):
+                raise SystemExit(0)
+        elif self.mode.get("stale_steer" if steer else "stale_interrupt"):
+            if steer:
+                self.finish(thread)
+            error(rid, stale)
+            if not steer:
+                self.finish(thread)
+        elif self.mode.get("other_steer_error" if steer else "other_interrupt_error"):
+            error(rid, "invalid input")
+            self.finish(thread)
+        else:
+            reply(rid, {"turnId": expected} if steer else {})
+            self.finish(thread, interrupted=not steer)
+
+    def dispatch(self, msg):
+        method, rid, p = msg.get("method"), msg.get("id"), msg.get("params") or {}
+        mode = self.mode
+        thread = self.threads.get(p.get("threadId"))
+        if method is None:
+            self.receive_reply(msg)
+        elif method == "initialize":
+            if mode.get("init_error"):
+                return error(rid, "not supported", -32601)
+            if mode.get("reject_capabilities") and "capabilities" in p:
+                return error(rid, "unsupported capabilities", -32602)
+            self.opt_out = set(p.get("capabilities", {}).get("optOutNotificationMethods", []))
+            reply(rid, {"codexHome": "fixture", "userAgent": "codex-cli/0.180.0"})
+        elif method == "initialized":
+            return
+        elif method == "config/read":
+            reply(rid, {"config": {"model": mode.get("default_model", "fixture-model"), "model_provider": None,
+                                   "model_reasoning_effort": "low", "secret": "NOT_FOR_LOGS"}})
+        elif method == "modelProvider/list":
+            reply(rid, {"data": [{"id": "openai"}, {"id": "proxy"}], "defaultProviderId": "openai"})
+        elif method == "model/list":
+            reply(rid, {"data": [{"id": name, "model": name, "supportedReasoningEfforts": [
+                {"reasoningEffort": "low"}, {"reasoningEffort": "high"}]}
+                for name in mode.get("models", ("fixture-model", "fixture-upgrade"))], "nextCursor": None})
+        elif method == "account/rateLimits/read":
+            rates = {"limitId": "codex", "planType": "prolite", "secondary": None, "primary": {
+                "usedPercent": mode.get("primary_used", 4), "windowDurationMins": 10080, "resetsAt": 1893456000}}
+            reply(rid, {"ordinaryUsageAllowed": True, "rateLimits": rates, "rateLimitsByLimitId": {"codex": rates}})
+        elif method == "account/usage/read":
+            reply(rid, {"dailyUsageBuckets": None, "threadUsage": None, "summary": dict.fromkeys((
+                "lifetimeTokens", "peakDailyTokens", "longestRunningTurnSec", "currentStreakDays", "longestStreakDays"))})
+        elif method == "windowsSandbox/readiness":
+            reply(rid, {"status": "ready"})
+        elif method == "command/exec":
+            if not isinstance(p.get("command"), list) or not p["command"]:
+                return error(rid, "expected command argv", -32602)
+            reply(rid, mode.get("command_result", {"exitCode": 0, "stdout": "OK_SANDBOX\n", "stderr": ""}))
+        elif method == "thread/start":
+            self.open_thread(method, rid, p, {})
+        elif method == "thread/read":
+            reply(rid, {"thread": self.view(thread, p.get("includeTurns", True)) if thread else None})
+        elif method == "thread/queue/list":
+            reply(rid, {"data": mode.get("queue_data", [])})
+        elif not thread and method.startswith(("thread/", "turn/")):
+            error(rid, "bad thread")
+        elif method in ("thread/resume", "thread/fork"):
+            self.open_thread(method, rid, p, thread)
+        elif method == "thread/turns/list":
+            turns = thread["turns"]
+            offset = int(p.get("cursor") or 0)
+            end = offset + (mode.get("turns_page_size") or p.get("limit") or len(turns))
+            reply(rid, {"data": turns[offset:end], "nextCursor": str(end) if end < len(turns) else None})
+        elif method == "thread/sample":
+            active = self.active.get(thread["id"])
+            latest = active["turn"] if active else next(iter(thread["turns"]), {})
+            if (thread.get("ephemeral") or thread.get("parentThreadId")
+                    or not latest or not isinstance(p.get("prompt"), str)):
+                return error(rid, "sample requires a persisted root thread, turn and prompt")
+            if p.get("expectedTurnId") != latest["id"] or (active and not p.get("allowInProgressTurn")):
+                return error(rid, "unexpected or in-progress source turn")
+            reply(rid, {"sourceTurnId": latest["id"], "responseId": "resp_" + uid(),
+                        "text": mode.get("sample_text", "Fixture consultation"),
+                        "inputTokens": 5, "cachedInputTokens": 1, "outputTokens": 2})
+        elif method in ("thread/compact/start", "turn/start"):
+            self.begin(thread, rid, p, compact=method == "thread/compact/start")
+        elif method in ("turn/steer", "turn/interrupt"):
+            self.live_action(thread, method, rid, p)
+        else:
+            error(rid, "unsupported fixture request", -32601)
 
 
 def main():
     sys.stdin.reconfigure(encoding="utf-8")
     sys.stdout.reconfigure(encoding="utf-8")
     if sys.argv[1:2] != ["app-server"]:
+        probes = {("--version",): "codex-cli 0.180.0", ("login", "status"): "Logged in using ChatGPT",
+                  ("exec", "--help"): "--json --output-last-message --output-schema",
+                  ("exec", "resume", "--help"): "--json --output-last-message --output-schema"}
+        if tuple(sys.argv[1:]) in probes:
+            print(probes[tuple(sys.argv[1:])])
+            return 0
         from fake_codex import main as exec_main
         return exec_main()
-    ctrl_env = os.environ.get("AGY_FAKE_CONTROL_DIR")
-    root = Path(ctrl_env) if ctrl_env else (Path.cwd() / ".git")
+    root = Path(os.environ.get("AGY_FAKE_CONTROL_DIR") or Path.cwd() / ".git")
+    if root.resolve() == Path(__file__).resolve().parents[1] / ".git":
+        raise ValueError("Use AGY_FAKE_CONTROL_DIR outside the source repository")
     root.mkdir(parents=True, exist_ok=True)
-    control = root/"fake-app-control.json"
-    mode = json.loads(control.read_text(encoding="utf-8")) if control.exists() else {}
-    state_path = root/"fake-app-thread.json"
-    state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
-    ledger = root/"fake-app-calls.jsonl"
-    pending = None
-    pending_start = None
-    loaded = False
-    active = None
-    def emit(value):
-        print(json.dumps(value), flush=True)
-    def record(request):
-        with ledger.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(request) + "\n")
-    def response(rid, result):
-        emit({"id": rid, "result": result})
-    def error(rid, code, message):
-        emit({"id": rid, "error": {"code": code, "message": message}})
-    def notify(method, **params):
-        emit({"method": method, "params": params})
-    def save():
-        state_path.write_text(json.dumps(state), encoding="utf-8")
-    def thread():
-        return {
-            "id": state.get("id"),
-            "cwd": mode.get("thread_cwd") or state.get("cwd"),
-            "modelProvider": mode.get("provider", state.get("provider", "openai")),
-            "status": {"type": "notLoaded" if mode.get("not_loaded") and not loaded else "idle"},
-            "turns": state.get("turns", []),
-        }
-    def finish(rid, params):
-        tid = str(uuid.uuid4())
-        report = {"outcome": "done", "summary": "Fixture implementation",
-                  "changes": ["value.py"], "checks": [], "issue": None}
-        (Path.cwd()/"value.py").write_text("VALUE = " + str(len(state["turns"])+1) + "\n", encoding="utf-8")
-        for name, value in mode.get("script_edits", {}).items():
-            path = Path.cwd() / name
-            if value is None:
-                path.unlink()
-            else:
-                path.write_text(value, encoding="utf-8", newline="\n")
-        failure = mode.get("terminal_error")
-        if mode.get("fail_on_turn") is not None and len(state["turns"]) + 1 != mode["fail_on_turn"]:
-            failure = None
-        turn = {"id": tid, "status": "failed" if failure else "completed", "error": failure, "items": [
-            {"type": "agentMessage", "phase": "final_answer", "text": json.dumps(report)}]}
-        state["turns"].insert(0, turn)
-        save()
-        notify("turn/started", threadId=state["id"], turn={"id": tid, "status": "inProgress"})
-        report_usage(tid)
-        if mode.get("ambiguous"):
-            error(rid, -32603, "ambiguous submission")
-            return
-        response(rid, {"turn": {"id": tid, "status": "inProgress"}})
-        if failure and mode.get("failure_delta"):
-            notify("item/agentMessage/delta", threadId=state["id"], turnId=tid, delta=mode["failure_delta"])
-        notify("item/completed", threadId=state["id"], turnId=tid, item={
-            "type": "fileChange", "changes": [{"path": str(Path.cwd() / "value.py")
-                                              if mode.get("absolute_event_path") else "value.py", "kind": "update"}]})
-        notify("turn/completed", threadId=state["id"], turn=turn)
-    def report_usage(tid):
-        total = {"inputTokens": 100 + 12*len(state["turns"]), "cachedInputTokens": 20+2*len(state["turns"]), "outputTokens": 50+8*len(state["turns"])}
-        for _ in range(2):
-            notify("thread/tokenUsage/updated", threadId=state["id"], turnId=tid,
-                   tokenUsage={"total": total, "last": {"inputTokens": 12, "cachedInputTokens": 2, "outputTokens": 8},
-                               "modelContextWindow": mode.get("context_window", 1000)})
-    def finish_active(status="completed"):
-        nonlocal active
-        tid = active
-        items = []
-        if status == "completed":
-            report = {"outcome": "done", "summary": "Fixture implementation",
-                      "changes": ["value.py"], "checks": [], "issue": None}
-            (Path.cwd()/"value.py").write_text("VALUE = " + str(len(state["turns"])+1) + "\n", encoding="utf-8")
-            items = [{"type": "agentMessage", "phase": "final_answer", "text": json.dumps(report)}]
-        turn = {"id": tid, "status": status, "error": None, "items": items}
-        state["turns"].insert(0, turn)
-        save()
-        active = None
-        report_usage(tid)
-        notify("turn/completed", threadId=state["id"], turn=turn)
+    server = Server(root)
     for line in sys.stdin:
         msg = json.loads(line)
-        record(msg)
-        method, rid, params = msg.get("method"), msg.get("id"), msg.get("params") or {}
-        if method is None:
-            if pending:
-                if msg.get("result") != {"decision": "decline"}:
-                    return 64
-                rid, params = pending
-                pending = None
-                finish(rid, params)
-            continue
-        if method == "initialize":
-            if mode.get("init_error"):
-                error(rid, -32601, "not supported")
-            else:
-                response(rid, {"codexHome": "fixture"})
-        elif method == "initialized":
-            continue
-        elif method == "config/read":
-            response(rid, {"config": {"model": "fixture-model", "model_provider": None,
-                                      "model_reasoning_effort": "low", "secret": "NOT_FOR_LOGS"}})
-        elif method == "modelProvider/list":
-            response(rid, {"data": [{"id": "openai"}, {"id": "proxy"}], "defaultProviderId": "openai"})
-        elif method == "model/list":
-            response(rid, {"data": [{"id": name, "model": name,
-                                    "supportedReasoningEfforts": [{"reasoningEffort": "low"},
-                                                                 {"reasoningEffort": "high"}]}
-                                   for name in mode.get("models", ("fixture-model", "fixture-upgrade"))], "nextCursor": None})
-        elif method == "account/rateLimits/read":
-            response(rid, {"ordinaryUsageAllowed": True, "rateLimits": {
-                "primary": {"usedPercent": mode.get("primary_used", 4), "windowDurationMins": 300},
-                "secondary": {"usedPercent": 29, "windowDurationMins": 10080}, "planType": "plus"}})
-        elif method in ("thread/start", "thread/resume"):
-            if method == "thread/start":
-                state = {"id": str(uuid.uuid4()), "cwd": params.get("cwd"), "provider": mode.get("provider", "openai"), "turns": []}
-                save()
-            elif params.get("threadId") != state.get("id"):
-                error(rid, -32600, "bad thread")
-                continue
-            loaded = True
-            response(rid, {"thread": thread(), "model": params.get("model", mode.get("default_model", "fixture-model")),
-                            "modelProvider": mode.get("provider", "openai"), "reasoningEffort": "low"})
-        elif method == "thread/read":
-            if params.get("threadId") != state.get("id"):
-                response(rid, {"thread": None})
-            else:
-                t = thread()
-                if not params.get("includeTurns", True):
-                    t = {k: v for k, v in t.items() if k != "turns"}
-                response(rid, {"thread": t})
-        elif method == "thread/turns/list":
-            turns = list(state.get("turns", []))
-            page_size = mode.get("turns_page_size")
-            if isinstance(page_size, int) and page_size > 0:
-                offset = int(params.get("cursor") or 0)
-                chunk = turns[offset:offset + page_size]
-                next_cursor = str(offset + page_size) if offset + page_size < len(turns) else None
-                response(rid, {"data": chunk, "nextCursor": next_cursor})
-            else:
-                response(rid, {"data": turns, "nextCursor": None})
-        elif method == "turn/start":
-            if params.get("threadId") != state.get("id"):
-                return 64
-            if mode.get("silent_start"):
-                continue
-            if mode.get("replay_previous_usage") and state["turns"]:
-                # CLI 0.171.0 may replay the previous Turn's last usage
-                # after turn/start arrives but before turn/started or its reply.
-                previous = state["turns"][0]["id"]
-                count = len(state["turns"])
-                notify("thread/tokenUsage/updated", threadId=state["id"], turnId=previous,
-                       tokenUsage={"total": {"inputTokens": 100 + 12*count,
-                                             "cachedInputTokens": 20 + 2*count,
-                                             "outputTokens": 50 + 8*count},
-                                   "last": {"inputTokens": 12, "cachedInputTokens": 2,
-                                            "outputTokens": 8}})
-            if mode.get("hold") and (not state["turns"] or mode.get("hold_all")):
-                active = str(uuid.uuid4())
-                notify("turn/started", threadId=state["id"], turn={"id": active, "status": "inProgress"})
-                if mode.get("hold_start_reply"):
-                    pending_start = rid
-                else:
-                    response(rid, {"turn": {"id": active, "status": "inProgress"}})
-                ids = {"threadId": state["id"], "turnId": active}
-                if mode.get("silent_noise"):
-                    notify("item/agentMessage/delta", **ids, delta="")
-                    notify("item/completed", **ids, item={"type": "userMessage"})
-                    notify("thread/tokenUsage/updated", **ids, tokenUsage={})
-                activity = mode.get("held_activity")
-                if activity == "reasoning":
-                    notify("item/reasoning/summaryTextDelta", **ids, delta="Planning the changes")
-                elif activity == "command":
-                    notify("item/started", **ids, item={"type": "commandExecution", "command": "long test"})
-                elif activity == "usage":
-                    report_usage(active)
-                if mode.get("finish_after"):
-                    time.sleep(mode["finish_after"])
-                    finish_active()
-            elif mode.get("approval"):
-                pending = (rid, params)
-                emit({"id": "server-approval", "method": "item/commandExecution/requestApproval",
-                      "params": {"threadId": state["id"]}})
-            else:
-                finish(rid, params)
-        elif method == "turn/steer":
-            if not active or params.get("expectedTurnId") != active:
-                error(rid, -32600, "no active turn to steer")
-            elif mode.get("stale_steer"):
-                finish_active()
-                error(rid, -32600, "no active turn to steer")
-            elif mode.get("other_steer_error"):
-                error(rid, -32600, "invalid input")
-                finish_active()
-            else:
-                response(rid, {"turnId": active})
-                finish_active()
-        elif method == "turn/interrupt":
-            if active and params.get("turnId") == active:
-                if pending_start is not None:
-                    response(pending_start, {"turn": {"id": active, "status": "inProgress"}})
-                    pending_start = None
-                if mode.get("unconfirmed_interrupt"):
-                    response(rid, {})
-                elif mode.get("stale_interrupt"):
-                    error(rid, -32600, "no active turn")
-                    finish_active()
-                elif mode.get("other_interrupt_error"):
-                    error(rid, -32600, "invalid input")
-                    finish_active()
-                else:
-                    response(rid, {})
-                    finish_active("interrupted")
-            else:
-                error(rid, -32600, "no active turn")
-        else:
-            error(rid, -32601, "unsupported fixture request")
+        with (root / "fake-app-calls.jsonl").open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(msg) + "\n")
+        with server.lock:
+            server.dispatch(msg)
     return 0
 
 

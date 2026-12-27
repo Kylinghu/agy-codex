@@ -12,7 +12,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-import test_runtime_slice1  # Initializes the project scripts path.
+from support import OfflineCase, FAKE_APP
+import platform_windows
+import workspace
 import config
 import routing
 import runtime
@@ -52,7 +54,7 @@ class RoutingHardeningTests(unittest.TestCase):
         self.assertEqual(result["quota_status"]["level"], "ok")
 
     def test_git_access_failure_is_not_nongit(self):
-        with tempfile.TemporaryDirectory() as root, mock.patch.object(runtime, "git", side_effect=runtime.WorkflowError("dubious ownership")):
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(workspace, "git", side_effect=runtime.WorkflowError("dubious ownership")):
             with self.assertRaisesRegex(runtime.WorkflowError, "dubious ownership"):
                 runtime.resolve_workspace(root)
 
@@ -96,9 +98,7 @@ class RoutingHardeningTests(unittest.TestCase):
             codex_home.mkdir()
             with mock.patch.dict("os.environ", {"AGY_CODEX_CONFIG": str(root / "absent"), "CODEX_HOME": str(codex_home)}):
                 launcher = ["fixture-launcher"]
-                key = routing._cache_key(root, {}, True, launcher)
-                data = {"rate_limits": {"rateLimits": {"primary": {"usedPercent": 90}}}}
-                runtime.atomic_json(root / "model-catalog-cache.json", {"key": key, "launcher": launcher, "cached_at": time.time(), "quota_observed_at": time.time(), "data": data})
+                routing.update_quota({"rateLimits": {"primary": {"usedPercent": 90}}}, root, launcher, {})
                 self.assertEqual(routing.cached_quota_warning(root, launcher=launcher)["level"], "warning")
                 self.assertEqual(routing.cached_quota_warning(root)["level"], "warning")
                 self.assertIsNone(routing.cached_quota_warning(root, launcher=["other"]))
@@ -159,12 +159,12 @@ class RoutingHardeningTests(unittest.TestCase):
         self.assertTrue(extended)
 
     def test_explicit_launcher_is_strict(self):
-        with mock.patch.object(runtime.shutil, "which", return_value=None):
+        with mock.patch.object(platform_windows.shutil, "which", return_value=None):
             with self.assertRaisesRegex(runtime.WorkflowError, "Explicit Codex launcher"):
                 runtime.resolve_codex("nonexistent-worker-xyz")
 
     def test_excluded_auto_launcher(self):
-        with mock.patch.dict("os.environ", {"AGY_CODEX_EXE": "C:/x/.codex/.sandbox-bin/codex.exe", "CODEX_CLI_PATH": ""}), mock.patch.object(runtime.shutil, "which", return_value=None), mock.patch.object(runtime, "_is_windows", return_value=False):
+        with mock.patch.dict("os.environ", {"AGY_CODEX_EXE": "C:/x/.codex/.sandbox-bin/codex.exe", "CODEX_CLI_PATH": ""}), mock.patch.object(platform_windows.shutil, "which", return_value=None), mock.patch.object(platform_windows, "_is_windows", return_value=False):
             with self.assertRaises(runtime.WorkflowError):
                 runtime.resolve_codex()
 
@@ -177,7 +177,7 @@ class RoutingHardeningTests(unittest.TestCase):
                 path.parent.mkdir(parents=True)
                 path.write_bytes(b"fixture")
             env = {"LOCALAPPDATA": str(local), "AGY_CODEX_EXE": "", "CODEX_CLI_PATH": ""}
-            with mock.patch.dict(os.environ, env), mock.patch.object(runtime.shutil, "which", return_value=None):
+            with mock.patch.dict(os.environ, env), mock.patch.object(platform_windows.shutil, "which", return_value=None):
                 info = runtime.resolve_codex_info()
             self.assertIn("1.10.0", info["path"])
             self.assertEqual(info["source"], "WindowsApps")
@@ -190,19 +190,17 @@ class RoutingHardeningTests(unittest.TestCase):
             self.assertEqual(observed(Path(root)), {})
 
 
-class RunHardeningTests(unittest.TestCase):
+class RunHardeningTests(OfflineCase):
     def setUp(self):
-        self.f = test_runtime_slice1.Slice1RuntimeTests("test_nongit_unicode_path_run_resume_and_token_filtering")
-        self.f.setUp()
-        self.addCleanup(self.f.doCleanups)
-        self.ws = runtime.resolve_workspace(self.f.make_nongit())
-        self.launcher = [sys.executable, str(test_runtime_slice1.FAKE_APP)]
+        super().setUp()
+        self.ws = runtime.resolve_workspace(self.make_nongit())
+        self.launcher = [sys.executable, str(FAKE_APP)]
 
     def run_worker(self, prompt="objective", **kwargs):
         return runtime.execute_run(self.ws, prompt, codex_cmd=self.launcher, timeout=15, **kwargs)
 
     def test_explicit_tier_overrides_config_and_explicit_model_wins(self):
-        self.f.configure(backend="app-server", codex={"model": "configured"},
+        self.configure(backend="app-server", codex={"model": "configured"},
                          routing={"tiers": {"heavy": {"model": "tier-model", "reasoning_effort": "high"}}})
         first, _ = self.run_worker(tier="heavy")
         self.assertEqual(first["codex_requested"]["model"], "tier-model")
@@ -222,14 +220,14 @@ class RunHardeningTests(unittest.TestCase):
     def test_changed_file_sources_and_usage(self):
         state, summary = self.run_worker()
         self.assertEqual(state["result_kind"], "final")
-        self.assertEqual(state["worker_event_files"], ["value.py"])
-        self.assertEqual(state["workspace_delta_files"], [])
+        self.assertEqual(state["observed_files"], ["value.py"])
+        self.assertEqual(state["workspace_delta_files"], ["value.py"])
         self.assertEqual(summary["usage"], state["usage"])
         self.assertEqual(state["context"]["last_input_tokens"], 12)
-        self.assertEqual(state["context"]["model_context_window"], 1000)
+        self.assertEqual(state["context"]["model_context_window"], 475000)
 
     def test_failed_turn_preserves_error_and_usage(self):
-        self.f.mode(terminal_error={"message": "Context too large", "codexErrorInfo": "contextWindowExceeded"})
+        self.mode(terminal_error={"message": "Context too large", "codexErrorInfo": "contextWindowExceeded"})
         state, summary = self.run_worker()
         self.assertEqual(state["status"], "failed")
         self.assertEqual(state["failure_reason"], "context_window_exceeded")
@@ -239,7 +237,7 @@ class RunHardeningTests(unittest.TestCase):
         self.assertGreater(state["usage"]["input_tokens"], 0)
 
     def test_exec_context_failure_has_same_recovery_action(self):
-        worker = self.f.tmp / "failed_exec.py"
+        worker = self.tmp / "failed_exec.py"
         worker.write_text('import json\nprint(json.dumps({"type":"thread.started","thread_id":"exec-thread"}), flush=True)\nprint(json.dumps({"type":"turn.failed","error":{"message":"Too much context","codexErrorInfo":"contextWindowExceeded"}}), flush=True)\n', encoding="utf-8", newline="\n")
         state, _ = runtime.execute_run(self.ws, "work", backend_override="exec", codex_cmd=[sys.executable, str(worker)], timeout=10)
         self.assertEqual(state["failure_reason"], "context_window_exceeded")
@@ -247,7 +245,7 @@ class RunHardeningTests(unittest.TestCase):
         self.assertEqual(state["error"], "Too much context")
 
     def test_queued_second_turn_failure_does_not_reuse_first_answer(self):
-        self.f.mode(terminal_error={"message": "second failed"}, fail_on_turn=2, failure_delta="second partial")
+        self.mode(terminal_error={"message": "second failed"}, fail_on_turn=2, failure_delta="second partial")
         original_open = inbox.open_window
         count = 0
         def open_and_queue(target, state):
@@ -259,7 +257,7 @@ class RunHardeningTests(unittest.TestCase):
             return window
         with mock.patch.object(inbox, "open_window", side_effect=open_and_queue):
             state, _ = self.run_worker()
-        self.assertEqual(len(self.f.calls("turn/start")), 2)
+        self.assertEqual(len(self.calls("turn/start")), 2)
         self.assertEqual(state["status"], "failed")
         self.assertEqual(state["result_kind"], "partial")
         result = (Path(state["artifact_dir"]) / "last-message.md").read_text(encoding="utf-8")
@@ -272,7 +270,7 @@ class RunHardeningTests(unittest.TestCase):
         real_clock = time.monotonic
         for rejected in (True, False):
             with self.subTest(rejected=rejected):
-                self.f.mode(hold=True, other_steer_error=rejected)
+                self.mode(hold=True, other_steer_error=rejected)
                 offset = [0]
                 fake_time = types.SimpleNamespace(monotonic=lambda: real_clock() + offset[0])
                 open_count = [0]

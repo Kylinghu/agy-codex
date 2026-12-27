@@ -1,271 +1,332 @@
-"""Live progress projection for both foreground CLI runs and Strict workflows."""
-from __future__ import annotations
-
-import asyncio
-import contextlib
+"""One projection for live progress, recovery evidence and offline RPC replay."""
+from collections import Counter
+from copy import deepcopy
 from pathlib import Path
-import queue
-import sys
+import re
+import threading
 import time
 
-from runtime import WorkflowError, atomic_json, now
+from common import WorkflowError, atomic_json, now
+from routing import _rates, quota_status, resolve_context_window
 
-POLL_SECONDS = 0.2
-DETAIL_SECONDS = 5.0
-DETAIL_LIMIT = 12
-PERSIST_SECONDS = 2.0
-CLI_THROTTLE_SECONDS = 3.0
-_DEFAULT_STREAM = object()
+TAIL_BYTES = 4096
+PERSIST_SECONDS = 2
+CLI_THROTTLE_SECONDS = 3
 
 
-def validate_mode(mode):
-    if mode not in ("stages", "detailed"):
-        raise WorkflowError("progress must be stages (default) or detailed.")
-    return mode
+def _summary(command):
+    """Expose executable/script names only. Never echo shell bodies or argument values."""
+    text = (command or "").strip()[:4096]
+    script = re.search(
+        r"\b(python(?:[\d.]+)?|py|node|bash|pwsh)(?:\.exe)?\s+"
+        r"(?:-[A-Za-z]+\s+)*['\"]?(?:[\w.\\:/-]*[/\\])?([\w.-]+\.(?:py|[cm]?js|sh|ps1))\b",
+        text, re.I)
+    if script:
+        return f"{script[1]} {script[2][:100]}"
+    module = re.search(r"\b(python[\d.]*|py)(?:\.exe)?\s+(?:-B\s+)?-m\s+([\w.]+)", text, re.I)
+    if module:
+        return f"{module[1]} -m {module[2][:80]}"
+    first = re.match(r'''"([^"]+)"|'([^']+)'|(\S+)''', text)
+    if first and "=" not in first[first.lastindex] and "://" not in first[first.lastindex]:
+        program = re.split(r"[/\\]", first[first.lastindex])[-1]
+        if re.fullmatch(r"[\w.+-]+", program):
+            return program[:80]
+    return "[command]"
 
 
-def _sanitize_name(name):
-    return "".join(c if c.isprintable() else " " for c in name)[:80]
+def _tail(text):
+    return text[-TAIL_BYTES:].encode("utf-8", "replace")[-TAIL_BYTES:]
 
 
-class CliProgress:
-    """Throttled, deduplicated progress reporter for foreground `user_cli.py run`.
+class Activity:
+    """Feed native RPC notifications, exec JSONL events or host stage/heartbeat facts.
 
-    Writes `progress.json` for offline status queries and emits concise single-line
-    updates to stderr (visible via AGY `manage_task(status)`) with no hard 12-line cap.
+    A Turn finishing does not finish the Run. Only finish() freezes elapsed times
+    and moves open commands to the unresolved list.
     """
-    def __init__(self, progress_path, run_id, *, stream=_DEFAULT_STREAM, throttle_seconds=CLI_THROTTLE_SECONDS):
-        self.path = Path(progress_path)
+
+    def __init__(self, path=None, run_id=None, *, stream=None, mode="stages",
+                 primary_thread_id=None, timeout=None, throttle_seconds=CLI_THROTTLE_SECONDS):
+        if mode not in ("stages", "detailed", "quiet"):
+            raise WorkflowError("progress must be stages, detailed or quiet.")
+        self.path = Path(path) if path else None
         self.run_id = run_id
-        self.stream = sys.stderr if stream is _DEFAULT_STREAM else stream
+        self.primary_thread_id = primary_thread_id
+        self.timeout = timeout
+        self.mode = mode
+        self.stream = stream if mode != "quiet" else None
         self.throttle_seconds = throttle_seconds
-        self.started = time.monotonic()
-        self.last_emit = 0.0
-        self.last_persist = 0.0
-        self.last_signature = None
-        self.files = set()
-        self.state = {
-            "schema_version": 1, "run_id": run_id, "stage": "worker",
-            "commands_completed": 0, "commands_running": 0,
-            "changed_file_count": 0, "recent_files": [],
-            "running": True, "elapsed_seconds": 0,
-            "updated_at": now(), "last_event_at": None,
+        self._lock = threading.Lock()
+        self._started = time.monotonic()
+        self._event_ms = None
+        self._ended = None
+        self._status = None
+        self._last_emit = self._last_write = float("-inf")
+        self._signature = None
+        self._facts = {"stage": "worker", "last_event_at": None, "last_snapshot_at": None,
+                       "context": None, "quota": None}
+        self._rates = None
+        self._files = {}
+        self._agents = {}
+        self._peak = 0
+        self._open = {}
+        self._closed = set()
+        self._counts = Counter()
+        self._failures = Counter()
+        self._recent = {}
+        self._last_failure = None
+
+    def _agent(self, tid, status=None, **details):
+        if not tid or tid == self.primary_thread_id:
+            return
+        agent = self._agents.setdefault(tid, {"thread_id": tid, "status": "active"})
+        if status in ("pendingInit", "running", "inProgress"):
+            agent["status"] = "active"
+        elif status in ("completed", "failed"):
+            agent["status"] = status
+        elif status in ("errored", "notFound", "interrupted", "shutdown"):
+            if agent["status"] != "completed" or status != "shutdown":
+                agent["status"] = "failed"
+        agent.update({key: val for key, val in details.items() if val is not None})
+        self._peak = max(self._peak, sum(a["status"] == "active" for a in self._agents.values()))
+
+    def _collab(self, sender, item):
+        spawn = item.get("tool") == "spawnAgent"
+        receivers = item.get("receiverThreadIds") or []
+        states = item.get("agentsStates") or {}
+        failed = item.get("status") in ("failed", "interrupted")
+        if spawn and failed and not receivers and not states:
+            # Failed spawns have no receiver thread. Keep them out of live concurrency.
+            key = (sender, item.get("id"))
+            self._agents[key] = {"thread_id": None, "parent_thread_id": sender,
+                                 "spawn_item_id": item.get("id"), "status": "failed"}
+        for tid in dict.fromkeys([*receivers, *states]):
+            status = (states.get(tid) or {}).get("status")
+            if spawn:
+                self._agent(tid, "failed" if failed else status, parent_thread_id=sender,
+                            spawn_item_id=item.get("id"), model=item.get("model"),
+                            effort=item.get("reasoningEffort"))
+            elif status or tid in self._agents:
+                self._agent(tid, status)
+
+    def _command(self, tid, item, done, tick):
+        name = _summary(item.get("command"))
+        iid = item.get("id") or item.get("item_id")
+        if not iid:  # Older exec progress callbacks omit item IDs.
+            if done:
+                iid = next((i for (t, i), cmd in self._open.items()
+                            if t == tid and (cmd["command"] == name or not item.get("command"))), None)
+            iid = iid or f"exec-{len(self._open) + len(self._closed)}"
+        key = tid, iid
+        if key in self._closed:
+            return
+        if key not in self._open:
+            self._agent(tid)
+            self._counts[tid] += 1
+            self._open[key] = {"thread_id": tid, "item_id": iid, "command": name,
+                               "start": tick, "start_ms": self._event_ms, "tail": b""}
+        if not done:
+            return
+        self._closed.add(key)
+        cmd = self._open.pop(key)
+        code = item.get("exitCode", item.get("exit_code"))
+        failed = code not in (None, 0) or item.get("status") in ("failed", "declined", "interrupted")
+        report = self._report(cmd, tick, code, item.get("durationMs", item.get("duration_ms")))
+        self._recent[tid] = {k: report[k] for k in ("item_id", "command", "duration_ms", "exit_code")}
+        if failed:
+            output = item.get("aggregatedOutput") or item.get("aggregated_output")
+            if output:
+                report["output_tail"] = _tail(output).decode("utf-8", "ignore")
+            self._failures[tid] += 1
+            self._last_failure = report
+
+    def _report(self, cmd, tick, code=None, duration=None):
+        if duration is None:
+            duration = int(1000 * (tick - cmd["start"]))
+            if cmd["start_ms"] is not None and self._event_ms is not None:
+                # Rapid offline replay must not collapse long-running commands to 0 ms.
+                duration = max(duration, self._event_ms - cmd["start_ms"])
+        return {"thread_id": cmd["thread_id"], "item_id": cmd["item_id"], "command": cmd["command"],
+                "exit_code": code, "output_tail": cmd["tail"].decode("utf-8", "ignore"),
+                "duration_ms": duration}
+
+    def _observe(self, paths):
+        for path in paths:
+            if isinstance(path, str) and path:
+                self._files.pop(path, None)
+                self._files[path] = None
+
+    def feed(self, event):
+        with self._lock:
+            if self._ended is not None:
+                return
+            if event.get("emittedAtMs") is not None:
+                self._event_ms = event["emittedAtMs"]
+            tick = time.monotonic()
+            method = event.get("method") or event.get("type")
+            params = event.get("params") or event
+            tid = params.get("threadId") or params.get("thread_id") or self.primary_thread_id
+            kind = event.get("kind")
+            if method == "item/commandExecution/outputDelta":
+                cmd = self._open.get((tid, params.get("itemId")))
+                if cmd:
+                    cmd["tail"] = (cmd["tail"] + _tail(params["delta"]))[-TAIL_BYTES:]
+                    if self.path or self.stream is not None:
+                        self._publish(tick, force=False)
+                return
+            if kind in ("stage", "heartbeat", "context", "quota", "snapshot"):
+                for key in ("stage", "context", "quota", "last_snapshot_at"):
+                    if key in event:
+                        self._facts[key] = deepcopy(event[key])
+                if "timeout_seconds" in event:
+                    self.timeout = event["timeout_seconds"]
+                if kind == "heartbeat":
+                    self._facts["last_heartbeat_at"] = now()
+            elif kind == "command":
+                self._command(tid, event, event.get("completed"), tick)
+            elif kind == "files":
+                self._observe(event["paths"])
+            elif method in ("thread/started", "thread.started"):
+                if not self.primary_thread_id:
+                    self.primary_thread_id = (params.get("thread") or {}).get("id") or tid
+            elif method == "thread/status/changed":
+                status = (params.get("status") or {}).get("type")
+                # Idle can precede the very first Turn. Only a terminal Turn proves success.
+                if not self.primary_thread_id or status not in ("active", "systemError"):
+                    return
+                self._agent(tid, "running" if status == "active" else "failed")
+            elif method in ("turn/started", "turn/completed"):
+                turn = params.get("turn") or {}
+                if not self.primary_thread_id and method == "turn/started":
+                    self.primary_thread_id = tid
+                self._agent(tid, "running" if method == "turn/started" else turn.get("status"))
+            elif method in ("item/started", "item/completed", "item.started", "item.completed"):
+                item = params.get("item") or {}
+                done = method.endswith("completed")
+                item_type = item.get("type")
+                if item_type in ("commandExecution", "command_execution"):
+                    self._command(tid, item, done, tick)
+                elif item_type in ("fileChange", "file_change"):
+                    self._agent(tid)
+                    for change in item.get("changes", []):
+                        operation = change.get("kind")
+                        self._observe([change.get("path")])
+                        if isinstance(operation, dict):
+                            self._observe([operation.get("movePath") or operation.get("move_path")])
+                elif item_type == "collabAgentToolCall" and (done or item.get("receiverThreadIds")):
+                    self._collab(item.get("senderThreadId") or tid, item)
+                else:
+                    return
+            elif method == "thread/tokenUsage/updated" and tid != self.primary_thread_id:
+                if not self.primary_thread_id:
+                    return
+                self._agent(tid)
+            elif method == "thread/tokenUsage/updated":
+                usage = params.get("tokenUsage") or {}
+                tokens = (usage.get("last") or {}).get("inputTokens")
+                window = resolve_context_window(usage, previous=self._facts["context"])
+                size = window["model_context_window"]
+                if type(tokens) is int and size:
+                    self._facts["context"] = {**window, "last_input_tokens": tokens,
+                                              "remaining_tokens": max(0, size - tokens),
+                                              "estimated_utilization": tokens / size}
+            elif method == "account/rateLimits/updated":
+                self._rates = _rates(params, self._rates)
+                self._facts["quota"] = {**quota_status(self._rates), "observed_at": time.time()}
+            else:
+                return
+            if kind != "heartbeat":
+                self._facts["last_event_at"] = now()
+            self._publish(tick, force=kind in ("stage", "heartbeat"))
+
+    def snapshot(self):
+        with self._lock:
+            return self._snapshot(time.monotonic())
+
+    def _snapshot(self, tick):
+        running = self._ended is None
+        if not running:
+            tick = self._ended
+        elapsed = int(tick - self._started)
+        pending = [self._report(cmd, tick) for cmd in self._open.values()]
+        active = pending if running else []
+        counts = Counter(cmd["thread_id"] for cmd in active)
+
+        def stats(tid):
+            return {"commands_total": self._counts[tid], "commands_running": counts[tid],
+                    "commands_failed": self._failures[tid],
+                    "last_command": self._recent[tid].copy() if tid in self._recent else None}
+
+        agents = [{**a, **stats(a["thread_id"])} for a in self._agents.values()
+                  if a["thread_id"] is None or a["thread_id"] != self.primary_thread_id]
+        statuses = Counter(a["status"] for a in agents)
+        return {
+            "schema_version": 2, "run_id": self.run_id, "display_mode": self.mode,
+            "running": running, "result_status": self._status, "updated_at": now(),
+            "elapsed_seconds": elapsed, **deepcopy(self._facts),
+            "remaining_seconds": max(0, self.timeout - elapsed) if self.timeout is not None else None,
+            "primary_thread": {"thread_id": self.primary_thread_id, **stats(self.primary_thread_id)},
+            "agents": agents, "agents_active": statuses["active"], "agents_peak": self._peak,
+            "agents_completed": statuses["completed"], "agents_failed": statuses["failed"],
+            "commands_total": len(self._closed) + len(pending), "commands_completed": len(self._closed),
+            "commands_failed": self._failures.total(), "commands_running": len(active),
+            "active_commands": active, "unresolved_commands": [] if running else pending,
+            "last_failed_command": self._last_failure.copy() if self._last_failure else None,
+            "observed_files": sorted(self._files), "recent_files": list(self._files)[-3:],
         }
 
-    def emit(self, event):
-        kind = event.get("kind")
-        if kind == "stage" and "stage" in event:
-            self.state["stage"] = event["stage"]
-        elif kind == "command":
-            if event.get("completed"):
-                self.state["commands_completed"] += 1
-                self.state["commands_running"] = max(0, self.state["commands_running"] - 1)
-            else:
-                self.state["commands_running"] += 1
-        elif kind == "files":
-            for path in event.get("paths", []):
-                if isinstance(path, str) and path:
-                    self.files.add(path)
-            self.state["changed_file_count"] = len(self.files)
-            self.state["recent_files"] = [_sanitize_name(n) for n in sorted(self.files)[-3:]]
-        elif kind == "heartbeat":
-            if "stage" in event:
-                self.state["stage"] = event["stage"]
-            self.state["last_heartbeat_at"] = now()
-            self._flush(force=True)
+    def finish(self, status):
+        with self._lock:
+            if self._ended is None:
+                self._ended = time.monotonic()
+                self._status = status
+                self._publish(self._ended, force=True)
+            return self._snapshot(self._ended)
+
+    def _publish(self, tick, *, force):
+        persist = self.path and (force or tick - self._last_write >= PERSIST_SECONDS)
+        stage = self._facts["stage"]
+        final = self._ended is not None
+        emit = self.stream is not None and (
+            final or not self._signature or stage != self._signature[0] or
+            (self.mode == "detailed" and tick - self._last_emit >= self.throttle_seconds))
+        if not persist and not emit:
             return
-        elif kind == "context":
-            self.state["context"] = event.get("context")
-        else:
-            return
-        self.state["last_event_at"] = now()
-        self._flush(force=False)
+        state = self._snapshot(tick)
+        if persist:
+            atomic_json(self.path, state)
+            self._last_write = tick
+        if emit:
+            line = self._line(state)
+            if final or self._signature != (stage, line):
+                try:
+                    print(line, file=self.stream, flush=True)
+                except (OSError, UnicodeError):
+                    self.stream = None
+                self._last_emit = tick
+                self._signature = stage, line
 
-    def _line(self, final_status=None):
-        elapsed = self.state["elapsed_seconds"]
-        files = f", files={self.state['changed_file_count']}" if self.state["changed_file_count"] else ""
-        recent = f" ({', '.join(self.state['recent_files'])})" if self.state["recent_files"] else ""
-        if final_status is not None:
-            return (f"[agy-codex {self.run_id}] {final_status} ({elapsed}s) | "
-                    f"cmds={self.state['commands_completed']}{files}{recent}")
-        active = f", running={self.state['commands_running']}" if self.state["commands_running"] else ""
-        utilization = (self.state.get("context") or {}).get("estimated_utilization", 0)
-        if utilization >= .75:
-            active += f", ctx={utilization:.0%}"
-        return (f"[agy-codex {self.run_id}] {self.state['stage']} ({elapsed}s) | "
-                f"cmds={self.state['commands_completed']}{active}{files}{recent}")
-
-    def _flush(self, *, force=False, final_status=None):
-        tick = time.monotonic()
-        self.state["elapsed_seconds"] = int(tick - self.started)
-        self.state["updated_at"] = now()
-        if final_status is not None:
-            self.state["running"] = False
-            self.state["result_status"] = final_status
-        signature = (
-            self.state["stage"], self.state["commands_completed"],
-            self.state["commands_running"], self.state["changed_file_count"],
-            (self.state.get("context") or {}).get("estimated_utilization"),
-            final_status,
-        )
-        should_persist = force or final_status is not None or (tick - self.last_persist >= PERSIST_SECONDS)
-        if should_persist:
-            atomic_json(self.path, self.state)
-            self.last_persist = tick
-        should_print = (
-            final_status is not None
-            or (signature != self.last_signature and (self.last_signature is None or tick - self.last_emit >= self.throttle_seconds))
-        )
-        if should_print and self.stream is not None:
-            try:
-                print(self._line(final_status), file=self.stream, flush=True)
-            except OSError:
-                pass
-            self.last_emit = tick
-            self.last_signature = signature
-
-    def finish(self, status, *, changed_files=None):
-        if changed_files is not None:
-            self.files = set(changed_files)
-            self.state["changed_file_count"] = len(self.files)
-            self.state["recent_files"] = [_sanitize_name(n) for n in sorted(self.files)[-3:]]
-        self._flush(force=True, final_status=status)
-
-
-class ProgressFeed:
-    def __init__(self, controller, ticket_id, round_number, mode="stages"):
-        self.mode = validate_mode(mode)
-        self.path = controller.ticket_dir(ticket_id) / "progress.json"
-        self.started = time.monotonic()
-        self.pending = queue.Queue(maxsize=1)
-        self.files = set()
-        self.producer = {"schema_version": 1, "ticket_id": ticket_id, "round": round_number, "display_mode": self.mode,
-                         "stage": "worker", "commands_completed": 0, "commands_running": 0, "changed_file_count": 0,
-                         "recent_files": [], "test_index": 0, "test_total": 0,
-                         "tests_completed": 0, "tests_failed": 0, "tests_skipped": 0, "test_result": None}
-        self.current = dict(self.producer)
-        self.last_log = self.started
-        self.last_persist = 0.0
-        self.last_signature = None
-        self.phase = "worker"
-        self.detail_count = 0
-        self.validation_announced = False
-
-    def emit(self, event):
-        """Called only by the controller thread; never call AGY from this thread."""
-        kind = event.get("kind")
-        if kind == "stage":
-            for key in ("stage", "round", "test_total"):
-                if key in event:
-                    self.producer[key] = event[key]
-        elif kind == "command":
-            if event.get("completed"):
-                self.producer["commands_completed"] += 1
-                self.producer["commands_running"] = max(0, self.producer["commands_running"] - 1)
-            else:
-                self.producer["commands_running"] += 1
-        elif kind == "files":
-            for path in event.get("paths", []):
-                if isinstance(path, str) and path:
-                    self.files.add(path)
-            self.producer["changed_file_count"] = len(self.files)
-            self.producer["recent_files"] = [_sanitize_name(name) for name in sorted(self.files)[-3:]]
-        elif kind == "test":
-            self.producer.update(test_index=event["index"], test_result=event["result"])
-            if event["result"] == "SKIPPED":
-                self.producer["tests_skipped"] += 1
-            elif event["result"] in {"PASS", "FAIL"}:
-                self.producer["tests_completed"] += 1
-                self.producer["tests_failed"] += event["result"] == "FAIL"
-        else:
-            return
-        self.producer["last_event_at"] = now()
-        snapshot = dict(self.producer)
-        # Only superseded display summaries are discarded; JSONL is untouched.
-        with contextlib.suppress(queue.Empty):
-            self.pending.get_nowait()
-        self.pending.put_nowait(snapshot)
-
-    def text(self):
-        value = self.current
-        elapsed = value.get("elapsed_seconds", 0)
-        if not value.get("running", True):
-            outcome = "准备复审" if value.get("result_status") == "REVIEW" else "已结束，结果需要处理"
-            return (f"本轮执行{outcome}；已完成 {value['commands_completed']} 条命令，记录 {value['changed_file_count']} 个变更文件；"
-                    f"独立验收通过 {value['tests_completed'] - value['tests_failed']} 项，失败 {value['tests_failed']} 项，跳过 {value['tests_skipped']} 项。")
-        if value["stage"] == "validation":
-            return (f"独立验收 {value['test_index']}/{value['test_total']}，已完成 {value['tests_completed']} 项，"
-                    f"失败 {value['tests_failed']} 项，跳过 {value['tests_skipped']} 项；本轮已用 {elapsed} 秒。")
-        if value["stage"] == "evidence":
-            return (f"正在整理复审证据；已完成 {value['tests_completed']}/{value['test_total']} 项独立验收，"
-                    f"失败 {value['tests_failed']} 项，跳过 {value['tests_skipped']} 项。")
-        names = "，近期文件：" + "、".join(value["recent_files"]) if value["recent_files"] else ""
-        active = f"正在执行 {value['commands_running']} 条命令，" if value["commands_running"] else ""
-        return (f"Codex 仍在执行，已用 {elapsed} 秒；{active}已完成 {value['commands_completed']} 条命令，"
-                f"记录 {value['changed_file_count']} 个变更文件{names}。")
-
-    def publish(self, phase_fn, log_fn, *, finished=None):
-        """Persist live facts; emit only selected changes, never timed log heartbeats."""
-        with contextlib.suppress(queue.Empty):
-            self.current = self.pending.get_nowait()
-        tick = time.monotonic()
-        self.current.update(elapsed_seconds=int(tick - self.started), updated_at=now(), running=finished is None)
-        if finished is not None:
-            self.current["result_status"] = finished
-        stage_changed = self.phase != self.current["stage"]
-        signature = tuple(str(self.current.get(key)) for key in
-                          ("stage", "commands_completed", "commands_running", "changed_file_count", "test_index", "test_result"))
-        activity = bool(self.current["commands_completed"] or self.current["commands_running"] or self.current["changed_file_count"] or self.current["test_index"])
-        first_validation = (self.current["stage"] == "validation" and self.current["test_index"] > 0
-                            and not self.validation_announced)
-        details_due = (self.mode == "detailed" and activity and signature != self.last_signature
-                       and (self.last_signature is None or tick - self.last_log >= DETAIL_SECONDS)
-                       and self.detail_count < DETAIL_LIMIT)
-        should_log = first_validation or details_due
-        if finished is not None:
-            should_log = activity
-        if finished is not None or stage_changed or should_log or tick - self.last_persist >= PERSIST_SECONDS:
-            atomic_json(self.path, self.current)
-            self.last_persist = tick
-        if stage_changed:
-            self.phase = self.current["stage"]
-            phase_fn({"validation": "独立验收", "evidence": "整理复审证据"}.get(self.phase, "Codex 执行"))
-        if should_log:
-            log_fn(self.text())
-            self.last_log, self.last_signature = tick, signature
-            if first_validation:
-                self.validation_announced = True
-            elif finished is None:
-                self.detail_count += 1
-
-
-async def run_controller(controller, method, ticket_id, phase_fn, log_fn, *, progress_mode="stages", **method_kwargs):
-    """Display progress while retaining ownership until subprocess cleanup ends."""
-    state = controller.load(ticket_id)
-    feed = ProgressFeed(controller, ticket_id, state["round"] + (method == controller.run), mode=progress_mode)
-    previous = controller.progress_callback
-    controller.progress_callback = feed.emit
-    controller.cancel.clear()
-    job = asyncio.get_running_loop().run_in_executor(None, lambda: method(ticket_id, **method_kwargs))
-    try:
-        while True:
-            done, _ = await asyncio.wait({job}, timeout=POLL_SECONDS)
-            if done:
-                result = job.result()
-                feed.publish(phase_fn, log_fn, finished=result["status"])
-                return result
-            feed.publish(phase_fn, log_fn)
-    except BaseException:
-        controller.cancel.set()
-        with contextlib.suppress(OSError):
-            feed.current.update(running=not job.done(), result_status="STOPPING", updated_at=now())
-            atomic_json(feed.path, feed.current)
-        while not job.done():
-            with contextlib.suppress(Exception, asyncio.CancelledError):
-                await asyncio.shield(job)
-        with contextlib.suppress(OSError):
-            feed.current.update(running=False, result_status="INTERRUPTED", updated_at=now())
-            atomic_json(feed.path, feed.current)
-        raise
-    finally:
-        controller.progress_callback = previous
+    def _line(self, state):
+        label = state["result_status"] or state["stage"]
+        prefix = f"agy-codex {self.run_id}" if self.run_id else "agy-codex"
+        line = (f"[{prefix}] {label} ({state['elapsed_seconds']}s) | "
+                f"cmds={state['commands_completed']}/{state['commands_total']}, "
+                f"agents={state['agents_active']}/{len(state['agents'])}, "
+                f"files={len(self._files)}")
+        if state["unresolved_commands"]:
+            line += f", unresolved={len(state['unresolved_commands'])}"
+        if self.mode == "detailed":
+            if state["active_commands"]:
+                command = max(state["active_commands"], key=lambda cmd: cmd["duration_ms"])
+                line += f", active={command['command']} ({command['duration_ms'] // 1000}s)"
+            if state["agents_failed"]:
+                line += f", agents_failed={state['agents_failed']}"
+            if state["remaining_seconds"] is not None:
+                line += f", remaining={state['remaining_seconds']}s"
+            utilization = (state["context"] or {}).get("estimated_utilization")
+            if utilization is not None:
+                line += f", ctx={utilization:.0%}"
+            used = (state["quota"] or {}).get("primary_used_percent")
+            if used is not None:
+                line += f", quota={used}%"
+        return line
