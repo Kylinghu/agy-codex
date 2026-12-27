@@ -457,6 +457,8 @@ class Server:
             end = offset + (mode.get("turns_page_size") or p.get("limit") or len(turns))
             reply(rid, {"data": turns[offset:end], "nextCursor": str(end) if end < len(turns) else None})
         elif method == "thread/sample":
+            if mode.get("not_loaded") and thread["id"] not in self.loaded:
+                return error(rid, "thread/sample requires a loaded source")
             active = self.active.get(thread["id"])
             latest = active["turn"] if active else next(iter(thread["turns"]), {})
             if (thread.get("ephemeral") or thread.get("parentThreadId")

@@ -160,24 +160,27 @@ class CliTests(OfflineCase):
         run = self.cli("run", "one", "--quiet")
         source = run["run_id"]
         self.mode(not_loaded=True)
-        answer = self.cli("consult", source, "What changed?", "--effort", "low")
-        self.assertEqual(answer["sourceTurnId"], run["last_turn_id"])
-        self.assertFalse(self.calls("thread/resume"))
         fork = self.cli("fork", source, "--last-turn-id", run["last_turn_id"])
         self.assertNotEqual(fork["thread_id"], run["thread_id"])
+        self.assertFalse(self.calls("thread/resume"))
+        answer = self.cli("consult", source, "What changed?", "--effort", "low")
+        self.assertEqual(answer["sourceTurnId"], run["last_turn_id"])
         compact = self.cli("compact", "--run", source)
         self.assertEqual(compact["status"], "completed")
         self.assertEqual(len(self.calls("turn/start")), 1)
-        self.assertEqual(len(self.calls("thread/queue/list")), 1)
-        self.assertEqual(len(self.calls("thread/resume")), 1)
+        self.assertEqual(len(self.calls("thread/queue/list")), 2)
+        self.assertEqual(len(self.calls("thread/resume")), 2)
 
     def test_compact_cannot_load_a_cold_thread_with_queued_work(self):
         run = self.cli("run", "test", "--quiet")
         self.mode(not_loaded=True, queue_data=[{"id": "held"}])
         error = self.cli("compact", run["run_id"], expected=2)
         self.assertIn("queued", error["error"])
+        consult_err = self.cli("consult", run["run_id"], "What changed?", expected=2)
+        self.assertIn("queued", consult_err["error"])
         self.assertEqual(self.calls("thread/resume"), [])
         self.assertEqual(self.calls("thread/compact/start"), [])
+        self.assertEqual(self.calls("thread/sample"), [])
         self.assertEqual(len(self.calls("turn/start")), 1)
 
     def test_blind_review_uses_frozen_sources_then_status_rechecks_snapshot(self):

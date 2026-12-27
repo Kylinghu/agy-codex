@@ -235,18 +235,22 @@ def _thread_command(args, ws, launcher):
             if not fork_id or fork_id == thread_id:
                 raise WorkflowError("App Server returned no distinct forked Thread ID.")
             return {**(reply if args.json_full else {}), "thread_id": fork_id, "source_thread_id": thread_id}
-        if args.action == "compact":
+        def load_cold(action_label):
+            nonlocal thread
             status = (thread.get("status") or {}).get("type")
             if status == "notLoaded":
-                # The compact operation requires a loaded thread. A cold resume
-                # can execute native queue items, so require an empty queue first.
+                # A cold resume can execute native queue items, so require an empty queue first.
                 queue = rpc.call("thread/queue/list", {"threadId": thread_id, "limit": 1})
                 if queue.get("data") != [] or queue.get("nextCursor"):
-                    raise WorkflowError("Cannot compact a Thread with queued submissions.")
+                    raise WorkflowError(f"Cannot {action_label} a Thread with queued submissions.")
                 loaded = rpc.call("thread/resume", {"threadId": thread_id, "excludeTurns": True,
                                                     "approvalPolicy": "never", "sandbox": "read-only"})
                 thread = loaded["thread"]
                 status = (thread.get("status") or {}).get("type")
+            return status
+
+        if args.action == "compact":
+            status = load_cold("compact")
             if status != "idle" or thread.get("id") != thread_id:
                 raise WorkflowError("Compaction requires an idle source Thread.")
             turn = native.compact_thread(rpc, thread_id)
@@ -256,6 +260,7 @@ def _thread_command(args, ws, launcher):
         question = args.prompt or args.question
         if not question:
             raise WorkflowError("Provide a question with --prompt or after the source Run ID.")
+        load_cold("consult")
         turn_id = args.expected_turn_id or state.get("active_turn_id")
         if not turn_id:
             # A later resume or compact may have advanced the shared Thread.
