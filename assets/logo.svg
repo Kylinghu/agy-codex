@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="6" y1="6" x2="58" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E293B"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="14" y1="16" x2="50" y2="48" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="55%" stop-color="#6366F1"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="56" height="56" rx="15" fill="url(#bg)"/>
+  <rect x="4.75" y="4.75" width="54.5" height="54.5" rx="14.25" stroke="url(#accent)" stroke-opacity="0.45" stroke-width="1.5"/>
+  <!-- Left: Antigravity four-point spark -->
+  <path d="M21 17C21.9 22.8 23.2 24.1 29 25C23.2 25.9 21.9 27.2 21 33C20.1 27.2 18.8 25.9 13 25C18.8 24.1 20.1 22.8 21 17Z" fill="#38BDF8"/>
+  <!-- Dual-brain bidirectional bridge -->
+  <path d="M27 32C30.5 32 33.5 32 37 32" stroke="url(#accent)" stroke-width="2.6" stroke-linecap="round"/>
+  <path d="M25 38.5C29.5 41.5 34.5 41.5 39 38.5" stroke="#6366F1" stroke-opacity="0.7" stroke-width="2" stroke-linecap="round"/>
+  <!-- Right: Codex engineering bracket / terminal mark -->
+  <path d="M40.5 22.5L49.5 32L40.5 41.5" stroke="#34D399" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="21" cy="43" r="2.6" fill="#818CF8"/>
+</svg>

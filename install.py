@@ -16,7 +16,7 @@ import uuid
 SOURCE = Path(__file__).resolve().parent
 MARKER = "INSTALLATION.json"
 PAYLOAD = ("plugin.json", "mcp_config.json", "README.md", "CHANGELOG.md", "LICENSE",
-           "install.py", "agents", "skills", "docs/wave1-runtime.md")
+           "install.py", "assets", "agents", "skills", "docs/wave1-runtime.md")
 
 
 def files(path):

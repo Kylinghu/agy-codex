@@ -3,6 +3,7 @@
   "name": "agy-codex",
   "displayName": "AGY Codex",
   "version": "1.0.0",
+  "logo": "assets/logo.svg",
   "description": "Coordinate Codex from Antigravity with a live side panel, image-guided tasks, Host Actions, event notifications and independent blind review.",
   "author": {
     "name": "Kylinghu",

@@ -40,6 +40,7 @@ class Wave2InstallTests(OfflineCase):
         self.assertEqual(marker["files"], self.inst.files(root))
         self.assertEqual(marker["version"], "1.0.0")
         self.assertEqual(marker["version"], load(root / "plugin.json")["version"])
+        self.assertIn("assets/logo.svg", marker["files"])
         for name in ("panel.html", "mcp_server.py", "manager.py"):
             self.assertIn("skills/agy-codex/scripts/bridge/" + name, marker["files"].keys(), name)
         for name in ("tests", "tools", "panel-src", "node_modules"):
