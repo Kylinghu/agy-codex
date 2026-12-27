@@ -53,7 +53,7 @@ def compact_json(value, *, budget=4094):
     if isinstance(value, list):
         value = {"items": value, "count": len(value)}
     out = {"truncated": True}
-    priority = ("status", "run_id", "quota_warning", "turn_pending", "failure_reason", "next_action",
+    priority = ("status", "run_id", "revision", "quota_warning", "turn_pending", "failure_reason", "next_action",
                 "thread_id", "activity", "pending_actions", "result_kind", "latest_run",
                 "file_counts", "unresolved_commands", "sandbox", "network", "profile", "provenance",
                 "requested_effort", "reported_turn_effort", "effort_confirmation", "timeout_seconds",
@@ -99,7 +99,8 @@ def _run_summary(state, summary_data=None, *, full=False):
         out = {**data, **state, "progress": progress}
     else:
         keys = (
-            "run_id", "thread_id", "continued_from", "handed_off_from", "status", "activity",
+            "run_id", "thread_id", "continued_from", "handed_off_from", "forked_from", "status", "activity",
+            "revision", "enable_host_actions", "blind_review", "isolation_mode",
             "pending_actions", "backend", "model_provider", "backend_model", "reported_turn_model", "codex_requested",
             "requested_effort", "reported_turn_effort", "effort_confirmation", "provenance",
             "profile", "sandbox", "network", "trace", "read_only_dirs", "timeout_seconds",
@@ -255,7 +256,11 @@ def _thread_command(args, ws, launcher):
         question = args.prompt or args.question
         if not question:
             raise WorkflowError("Provide a question with --prompt or after the source Run ID.")
-        turn_id = args.expected_turn_id or state.get("active_turn_id") or state.get("last_turn_id")
+        turn_id = args.expected_turn_id or state.get("active_turn_id")
+        if not turn_id:
+            # A later resume or compact may have advanced the shared Thread.
+            page = rpc.call("thread/turns/list", {"threadId": thread_id, "sortDirection": "desc", "limit": 1})
+            turn_id = next((item.get("id") for item in page.get("data", [])), None)
         return native.sample_thread(rpc, thread_id, turn_id, question, effort=args.effort, model=args.model,
                                     allow_in_progress_turn=args.allow_in_progress_turn)
 
@@ -275,14 +280,9 @@ def _review(args, ws, launcher):
     if not requirement:
         raise WorkflowError("Supply --run, --requirement or --requirement-file for review.")
     before = runtime.snapshot(ws)
-    diff = (Path(args.diff).read_text(encoding="utf-8-sig") if args.diff
-            else evidence.review_diff(ws, before, source))
-    tests = (Path(args.test_evidence).read_text(encoding="utf-8-sig") if args.test_evidence
-             else runtime.current_checks(ws, source or {}, before))
-    packet = {"requirement": requirement, "diff": diff, "test_evidence": tests,
-              "snapshot": {**evidence.snapshot_identity(before), "dirty_files": before["dirty_files"],
-                           "preexisting_dirty_files": (source or {}).get("preexisting_dirty_files", []),
-                           "delivery_files": (source or {}).get("delivery_files", [])}}
+    packet = runtime.review_packet(ws, before, source or {}, requirement,
+                                  Path(args.diff).read_text(encoding="utf-8-sig") if args.diff else None,
+                                  Path(args.test_evidence).read_text(encoding="utf-8-sig") if args.test_evidence else None)
     directory = ws.state_dir / "reviews" / runtime.make_run_id()
     with native.Client(ws.root_path, launcher, directory, timeout=args.timeout, trace="minimal") as rpc:
         review = native.run_isolated_review(rpc, ws.root_path, packet, model=args.model, effort=args.effort,
@@ -343,6 +343,14 @@ def _parser():
     status.add_argument("--run")
     status.add_argument("--limit", type=int, default=10)
     status.add_argument("--reconcile", action="store_true")
+    wait = commands.add_parser("wait", help="Observe a Run until a Host Action or terminal outcome")
+    wait.add_argument("run_id")
+    wait.add_argument("--data-dir", type=Path, help="Same plugin data directory as the MCP server")
+    wait.add_argument("--cwd")
+    wait.add_argument("--after", type=int, default=0)
+    wait.add_argument("--notify-on", default="escalation,done")
+    wait.add_argument("--timeout", type=float)
+    wait.add_argument("--json", action="store_true", help="Compact JSON (the default)")
     mail = command("inbox", "Send an instruction or read delivery acknowledgements")
     mail.add_argument("operation", choices=("queue", "steer", "interrupt", "status"))
     mail.add_argument("text", nargs="?", default="")
@@ -414,11 +422,30 @@ def _dispatch(args):
     return _thread_command(args, ws, launcher), True
 
 
+def _wait(args):
+    from bridge import manager
+    try:
+        result = manager.wait(args.run_id, args.after, [s.strip() for s in args.notify_on.split(",")],
+                              args.timeout, cwd=args.cwd or args.top_cwd, data_dir=args.data_dir)
+        code = 3 if result["event"] == "timeout" else 0
+    except (ValueError, WorkflowError, OSError) as exc:
+        result = {"event": "error", "error": str(exc), "run_id": args.run_id}
+        code = 3 if isinstance(exc, OSError) else 2
+    if result.get("requests") and len(_json(result).encode()) > 4094:
+        # Preserve the IDs of the entire batch before including any long arguments.
+        result.update(truncated=True, pending_actions=len(result["requests"]))
+        result["requests"] = [{k: row[k] for k in ("request_id", "name")} for row in result["requests"]]
+    print(compact_json(result))
+    return code
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(errors="backslashreplace")
     args = _parser().parse_args(argv)
+    if args.action == "wait":
+        return _wait(args)
     try:
         data, ok = _dispatch(args)
     except (WorkflowError, OSError, ValueError, subprocess.SubprocessError) as exc:

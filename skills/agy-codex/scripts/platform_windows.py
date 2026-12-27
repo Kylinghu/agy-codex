@@ -231,10 +231,6 @@ def worktree_lock(path, *, wait_seconds=0.0):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a+b") as f:
-        f.seek(0, os.SEEK_END)
-        if f.tell() == 0:
-            f.write(b"0")
-            f.flush()
         deadline = time.monotonic() + max(0.0, wait_seconds)
         while True:
             f.seek(0)
@@ -251,6 +247,12 @@ def worktree_lock(path, *, wait_seconds=0.0):
                     raise WorkflowError("This worktree already has an active writer; no second worker was started.") from exc
                 time.sleep(0.02)
         try:
+            # Both file locks and Windows byte-range locks can extend past
+            # EOF. Only the winner may initialize a newly-created lock file.
+            f.seek(0, os.SEEK_END)
+            if f.tell() == 0:
+                f.write(b"0")
+                f.flush()
             yield
         finally:
             if os.name == "nt":

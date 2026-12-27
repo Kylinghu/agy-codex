@@ -85,10 +85,11 @@ def sample_thread(rpc, thread_id, expected_turn_id, prompt, *, allow_in_progress
     return rpc.call("thread/sample", params)
 
 
-def submit_tool_output(rpc, thread_id, name, output, *, retain=True, images=()):
+def submit_tool_output(rpc, thread_id, name, output, *, retain=True, images=(), turn_params=None, check=None):
     """Start a new turn for a deferred result. Synchronous replies use the original RPC ID."""
-    return rpc.call("turn/start", {"threadId": thread_id, "input": _inputs("", images),
-                                   "toolOutput": {"name": name, "output": output, "retain": retain}})
+    return rpc.call("turn/start", {**(turn_params or {}), "threadId": thread_id, "input": _inputs("", images),
+                                   "toolOutput": {"name": name, "output": output, "retain": retain}},
+                    **({"check": check} if check else {}))
 
 
 @contextlib.contextmanager
@@ -225,7 +226,8 @@ def _default_supplement_prompt(queued, has_schema):
 
 
 def _open_thread(rpc, ws, state, requested, verify_external, dynamic_tools):
-    existing = state.get("thread_id") or state.get("requested_external_thread_id")
+    fork = state.get("fork_source_thread_id")
+    existing = fork or state.get("thread_id") or state.get("requested_external_thread_id")
     if existing and verify_external:
         meta = rpc.call("thread/read", {"threadId": existing, "includeTurns": False}, timeout=20).get("thread") or {}
         if meta.get("id") != existing:
@@ -252,14 +254,19 @@ def _open_thread(rpc, ws, state, requested, verify_external, dynamic_tools):
         params["config"] = {"agents": agents}
     if existing:
         params.update(threadId=existing, excludeTurns=True)
+        if fork and state.get("fork_turn_id"):
+            params["lastTurnId"] = state["fork_turn_id"]
     elif dynamic_tools:
         params["dynamicTools"] = list(dynamic_tools)
-    result = rpc.call("thread/resume" if existing else "thread/start", params, timeout=30)
+    method = "thread/fork" if fork else "thread/resume" if existing else "thread/start"
+    result = rpc.call(method, params, timeout=30)
     thread = result.get("thread") or {}
     thread_id = thread.get("id")
     if not isinstance(thread_id, str) or not thread_id:
         raise WorkflowError("App Server returned no Thread ID.")
-    if existing and existing != thread_id:
+    if fork and fork == thread_id:
+        raise WorkflowError("App Server returned no distinct forked Thread ID.")
+    if existing and not fork and existing != thread_id:
         raise WorkflowError("Resumed App Server returned a different Session ID.")
     if verify_external and thread.get("cwd") and not runtime.thread_cwd_matches_workspace(ws, thread["cwd"]):
         raise WorkflowError("Resumed external Thread cwd does not match this workspace.")
@@ -337,7 +344,7 @@ def run(ws, state, save_fn, launcher, requested, artifact_dir, inbox_target, pro
         verify_external_thread=False, extra_env=None, extra_writable_roots=None,
         first_activity_timeout=runtime.FIRST_ACTIVITY_TIMEOUT, record_route=None,
         on_quota_warning=None, usage_baselines=None, on_notification=None, on_request=None,
-        dynamic_tools=(), on_client=None):
+        dynamic_tools=(), on_client=None, deferred_actions=None):
     start = time.monotonic()
     last_heartbeat = start
     last_activity = 0.0
@@ -408,6 +415,8 @@ def run(ws, state, save_fn, launcher, requested, artifact_dir, inbox_target, pro
             state["turn_accepted"] = True
             state["effort_confirmation"] = "accepted_not_reported"
             usage.bind_turn(tid)
+            if deferred_actions and delivering:
+                deferred_actions.bind_delivery(tid)
             save_fn("turn_bound")
 
         def notify(event):
@@ -481,6 +490,7 @@ def run(ws, state, save_fn, launcher, requested, artifact_dir, inbox_target, pro
             on_client(rpc)
         images = [ref["path"] for ref in state.get("evidence_refs", []) if ref["type"] == "localImage"]
         queued = []
+        delivering = False
         while True:
             first = FirstActivity(first_activity_timeout)
             window = inbox.open_window(inbox_target, state)
@@ -553,7 +563,16 @@ def run(ws, state, save_fn, launcher, requested, artifact_dir, inbox_target, pro
             started = {}
             transport_lost = False
             try:
-                started = rpc.call("turn/start", params, check=awaiting_reply)["turn"]
+                if delivering:
+                    # The original dynamic RPC already received accepted_async.
+                    # Reserve and observe this new Turn just like a queued Turn.
+                    reply = deferred_actions.deliver(rpc, thread_id, turn_params=params,
+                                                     check=awaiting_reply, relay_children=True)
+                    if not reply:
+                        raise WorkflowError("No deferred result for this Thread.")
+                    started = reply["turn"]
+                else:
+                    started = rpc.call("turn/start", params, check=awaiting_reply)["turn"]
                 tid = started.get("id")
                 if not tid or state["active_turn_id"] not in (None, tid):
                     raise WorkflowError("App Server Turn identity could not be reconciled.")
@@ -623,6 +642,10 @@ def run(ws, state, save_fn, launcher, requested, artifact_dir, inbox_target, pro
                 raise Interrupted("App Server Turn interrupted. Continue the same Session.")
             if status != "completed":
                 return 1
+            delivering = (not queued and not transport_lost and deferred_actions is not None
+                          and bool(deferred_actions.deferred()))
+            if delivering:
+                continue
             if not queued:
                 on_line({"type": "turn.completed", "usage": usage.data})
                 return 0

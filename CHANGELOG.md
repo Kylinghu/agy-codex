@@ -1,13 +1,21 @@
 # Changelog
 
-## 1.0.0 — Wave 1 — 2026-12-27
+## 1.0.0 — 2026-12-27
+
+### Wave 2
+
+- Add a shared Run manager, five MCP tools, an aux_pane, host requests and blind review from a source Run or frozen diff.
+- Add `wait RUN_ID --after REV --data-dir DIR` for event notifications. A timeout exits with code 3.
+- Bind MCP to the installing interpreter and include the offline panel. Preserve backups and task state across upgrades and uninstall.
+
+### Wave 1
 
 - Replace the former workflow controller with one Run CLI. Use `run` for a new task, `--resume` for the same thread and `--handoff-from` for a fresh thread. Reconcile pending turns before either continuation.
 - Add execution profiles, separate sandbox and network settings, per-run subagent limits, image input and parameter provenance. Resuming a read-only run preserves that boundary by default.
 - Multiplex App Server requests and support `fork`, `compact`, `consult` and independent `review`. Report whether the server confirmed isolated evidence tools or the reviewer used a new read-only thread.
 - Track commands and token deltas across observed threads. Separate operation paths, workspace changes and delivery candidates. Save failed and unresolved commands in checkpoints and bind check validity to the workspace and Git index.
 - Separate quota observations from the model catalog, filter noisy traces and bound compact JSON output. Add sandbox command probes, Windows long-path cleanup and explicit maintenance of abandoned temporary directories.
-- Add eight sanitized RPC replays. Move the developer smoke utility to `tools/`. The MCP server, task manager, event wakeups, host actions, sidebar and packaging changes remain planned for Wave 2.
+- Add eight sanitized RPC replays. Move the developer smoke utility to `tools/`.
 
 ## 0.3.3 — 2026-12-06
 

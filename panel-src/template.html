@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-@@SCRIPT_HASH@@'; style-src 'sha256-@@STYLE_HASH@@'; img-src data: blob:; base-uri 'none'; form-action 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AGY Codex</title>
+  <style>@@STYLE@@</style>
+</head>
+<body>
+  <header>
+    <div class="line">
+      <svg class="logo" viewBox="0 0 20 20" aria-hidden="true">
+        <path d="m3 5 5 5-5 5m7 0h7M11 4h6"/>
+      </svg>
+      <select id="runs" aria-label="切换运行任务" disabled><option>AGY Codex</option></select>
+      <button id="refresh" class="icon" aria-label="刷新任务" title="刷新任务" disabled>
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M16 8a6.3 6.3 0 1 0 0 4m0-9v5h-5"/></svg>
+      </button>
+    </div>
+    <div id="overview" hidden>
+      <div id="workspace" dir="auto"></div>
+      <div class="line spread">
+        <strong id="status" role="status"></strong>
+        <span id="elapsed" class="mono"></span>
+      </div>
+      <progress id="budget" aria-label="已用时间预算" max="100" value="0"></progress>
+    </div>
+    <div id="offline" role="alert" hidden></div>
+    <button id="overviewRetry" hidden>查看全部任务</button>
+  </header>
+  <main id="scroll">
+    <div id="empty" role="status">正在连接 Antigravity…</div>
+    <div id="detail" hidden>
+      <section id="alerts" aria-label="待办和异常" hidden>
+        <div id="pendingCount" class="muted" hidden></div>
+        <div id="requests"></div>
+        <div id="failure" class="notice danger" hidden>
+          <strong>最近失败</strong>
+          <pre id="failureText"></pre>
+        </div>
+      </section>
+      <section>
+        <div class="line spread"><h2>线程活动</h2><span id="activity"></span></div>
+        <div id="tree"></div>
+        <details id="commands" hidden><summary>命令</summary><pre id="commandText"></pre></details>
+        <details id="logs" hidden><summary>日志尾部</summary><pre id="tail"></pre></details>
+        <details id="reply" hidden><summary>最近答复</summary><div id="message"></div></details>
+      </section>
+      <section>
+        <div class="line spread"><h2>资源用量</h2><span id="total" class="mono"></span></div>
+        <div id="resources"></div>
+      </section>
+      <section>
+        <div class="line spread"><h2>验收检查</h2><span id="checkCount"></span></div>
+        <div id="checks"></div>
+      </section>
+      <section>
+        <div class="line spread">
+          <h2>工作区文件</h2>
+          <button id="context" hidden title="替换下一条消息的附加上下文">附加任务摘要</button>
+        </div>
+        <details id="deliveries" open><summary id="deliveryTitle">交付文件</summary><div id="delivery"></div></details>
+        <details id="changes"><summary id="deltaTitle">工作区变更</summary><div id="delta"></div></details>
+      </section>
+    </div>
+  </main>
+  <footer>
+    <div class="line" id="feedback" hidden>
+      <span id="feedbackText" role="status"></span>
+      <button class="icon" id="dismiss" aria-label="关闭提示">×</button>
+    </div>
+    <div id="composer" hidden>
+      <textarea id="text" rows="2" maxlength="8192" aria-label="补充指令" placeholder="补充指令…" disabled></textarea>
+      <details id="attachments">
+        <summary>图片路径 · 仅 Steer</summary>
+        <textarea id="images" rows="2" aria-label="本地图片路径，每行一个" placeholder="本地图片路径，每行一个"></textarea>
+      </details>
+      <div id="controls">
+        <button id="steer" class="primary" title="纠偏当前轮次" disabled>Steer</button>
+        <button id="queue" title="排入下一轮，仅限文本" disabled>Queue</button>
+        <button id="interrupt" title="中断当前轮次" disabled>Interrupt</button>
+        <button id="kill" class="danger" title="终止任务进程树" disabled>Kill</button>
+      </div>
+    </div>
+  </footer>
+  <dialog id="confirm" aria-labelledby="confirmTitle" aria-describedby="confirmText">
+    <h2 id="confirmTitle"></h2>
+    <p id="confirmText"></p>
+    <div class="line">
+      <button id="cancel" autofocus>取消</button>
+      <button id="proceed" class="danger"></button>
+    </div>
+  </dialog>
+  <!-- Bundled @modelcontextprotocol/ext-apps 2.2.0. AGY Codex wraps the
+       SDK exports and disables its code generation probe for CSP.
+@@LICENSE@@
+  -->
+  <script type="module">@@SCRIPT@@</script>
+</body>
+</html>

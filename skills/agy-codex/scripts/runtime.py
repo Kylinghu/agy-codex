@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import math
 import os
 from pathlib import Path
@@ -113,14 +114,19 @@ def load_run(ws, run_id):
     return read_json(run_dir_for(ws, run_id) / "run.json")
 
 
-def save_run(ws, state, event=None):
+def save_run(ws, state, event=None, *, before_publish=None):
     state["updated_at"] = now()
+    state["revision"] = state.get("revision", 0) + 1
+    if event:
+        state.setdefault("event_revisions", {})[event] = state["revision"]
     directory = run_dir_for(ws, state["run_id"])
+    if before_publish:
+        before_publish()
     atomic_json(directory / "run.json", state)
     if event:
         with (directory / "events.jsonl").open("a", encoding="utf-8") as f:
             f.write(json.dumps({
-                "at": now(), "event": event, "status": state.get("status"),
+                "at": now(), "event": event, "revision": state["revision"], "status": state.get("status"),
                 "thread_id": state.get("thread_id"), "turn_id": state.get("active_turn_id"),
             }, ensure_ascii=False) + "\n")
             f.flush(); os.fsync(f.fileno())
@@ -260,7 +266,7 @@ def build_handoff_context(ws, handoff_spec):
         checkpoint["verified_checks"] = current_checks(ws, checkpoint)
     if checkpoint.get("snapshot_status") in ("unavailable", "partial"):
         lines.append("- Latest workspace snapshot incomplete. Recheck all file changes.")
-    for key in ("last_failed_command", "unresolved_commands", "verified_checks"):
+    for key in ("last_failed_command", "unresolved_commands", "verified_checks", "host_results"):
         if checkpoint.get(key):
             lines.append(f"- {key}: " + json.dumps(checkpoint[key], ensure_ascii=False)[:8192])
     if checkpoint:
@@ -416,7 +422,8 @@ def execute_run(
     output_schema=None, codex_cmd=None, timeout=None, first_activity_timeout=FIRST_ACTIVITY_TIMEOUT,
     cancel=None, progress="stages", stream=None, on_quota_warning=None, on_event=None,
     on_state_sync=None, on_request=None, dynamic_tools=(), on_client=None,
-    auto_reconcile=False, isolate_temp=None,
+    auto_reconcile=False, isolate_temp=None, state_writer=None, deferred_actions=None,
+    fork_from=None, blind_review=False, review_of=None, review_diff=None,
 ):
     """Own a Run. on_client receives the live client, then None at teardown.
 
@@ -430,8 +437,12 @@ def execute_run(
         raise WorkflowError("--first-activity-timeout must be nonnegative (0 disables it).")
     if not isinstance(prompt, str) or (not prompt.strip() and not images):
         raise WorkflowError("Provide a nonempty prompt or an image.")
-    if resume is not None and handoff_from is not None:
-        raise WorkflowError("Cannot combine --resume and --handoff-from.")
+    if sum(v is not None for v in (resume, handoff_from, fork_from)) + bool(blind_review) > 1:
+        raise WorkflowError("Cannot combine --resume, --handoff-from, fork or blind review.")
+    if blind_review:
+        if images or dynamic_tools:
+            raise WorkflowError("A blind review accepts only the frozen evidence packet.")
+        sandbox = "read-only"
     cancel = cancel or threading.Event()
     cfg = config.load(ws.state_dir)
     policy = routing.policy(ws.state_dir)
@@ -440,12 +451,21 @@ def execute_run(
     backend = backend_override or cfg.get("backend", "auto")
     if backend not in ("auto", "app-server", "exec"):
         raise WorkflowError("backend must be auto, app-server, or exec.")
-    requires_server = bool(on_request or dynamic_tools or on_client)
+    requires_server = bool(on_request or dynamic_tools or on_client or blind_review or fork_from)
     if backend == "exec" and requires_server:
         raise WorkflowError("Live RPC callbacks and dynamic tools require App Server.")
-    resolved = resolve_resume(ws, resume, requested_provider=explicit_provider)
+    resolved = resolve_resume(ws, fork_from if fork_from is not None else resume, requested_provider=explicit_provider)
     external = resolved["external"]
     prior = resolved.get("prior_run")
+    fork_turn = None
+    if fork_from and not external and fork_from in ("last", resolved["continued_from"]):
+        # Fork a Run at its own boundary, even after later resumes of this Thread.
+        prior = load_run(ws, resolved["continued_from"])
+        fork_turn = prior.get("last_turn_id")
+        if not fork_turn or not prior.get("turn_accepted", True):
+            raise WorkflowError("Fork source has no confirmed Turn boundary.")
+    if dynamic_tools and prior and not prior.get("host_tools_declared", prior.get("enable_host_actions")):
+        raise WorkflowError("This Thread did not declare Host Actions. Use handoff_from to enable them.")
     if external and backend == "exec":
         raise WorkflowError("Cannot safely resume an unregistered external Thread ID via exec backend.")
     settings = config.resolve_execution(
@@ -463,6 +483,13 @@ def execute_run(
         routing.verify_provider(ws.state_dir, requested.get("model_provider"))
 
     task_prompt = origin = prompt
+    if prior and prior.get("artifact_dir"):
+        original = _origin_prompt(Path(prior["artifact_dir"]))
+        if original:
+            origin = original if prompt == original else original + "\n\n[Follow-up]\n" + prompt
+    if prior and prior.get("host_results"):
+        prompt += "\n[Deferred Host Action evidence. Verify before using.]\n" + json.dumps(
+            prior["host_results"], ensure_ascii=False)
     source = None
     if handoff_from is not None:
         source, header = build_handoff_context(ws, handoff_from)
@@ -489,7 +516,7 @@ def execute_run(
     projector = Activity(directory / "progress.json", run_id, stream=stream, mode=progress, timeout=timeout)
     state = {
         "schema_version": 2, "run_id": run_id, "owner_pid": os.getpid(),
-        "thread_id": None if external else resolved["thread_id"],
+        "thread_id": None if external or fork_from else resolved["thread_id"],
         "requested_external_thread_id": resolved["thread_id"] if external else None,
         "continued_from": resolved["continued_from"], "handed_off_from": source["run_id"] if source else None,
         "workspace_key": ws.workspace_key, "cwd": str(ws.root_path), "is_git": ws.is_git,
@@ -514,6 +541,13 @@ def execute_run(
     }
     if oid:
         state["objective_id"] = oid
+    if fork_from:
+        state.update(forked_from=fork_from, fork_source_thread_id=resolved["thread_id"],
+                     fork_turn_id=fork_turn, continued_from=None)
+    if deferred_actions or (prior or {}).get("host_tools_declared"):
+        state["host_tools_declared"] = not external
+    if blind_review:
+        state.update(blind_review=True, review_of=review_of)
     started = time.monotonic()
     summary = EventSummary()
 
@@ -543,8 +577,19 @@ def execute_run(
         state.update(evidence.file_ledger(ws.root_path, observed, baseline, current))
         state["changed_files"] = state["delivery_files"]
 
+    def publish(event, prepare):
+        if state_writer:
+            state_writer(ws, state, event, before_publish=prepare)
+        else:
+            if prepare:
+                prepare()
+            save_run(ws, state, event)
+        if on_state_sync:
+            on_state_sync(state, event)
+
     def save(event=None):
         state["elapsed_seconds"] = round(time.monotonic() - started, 2)
+        checkpoint = None
         if event and state["status"] == "running":
             if event in ("heartbeat", "soft_brake_attempted"):
                 files(capture())
@@ -554,10 +599,8 @@ def execute_run(
                             "timeout_seconds": timeout + state.get("grace_seconds_added", 0)})
             view = projector.snapshot()
             state["swarm"] = _swarm(view)
-            evidence.write_checkpoint(directory, state, view)
-        save_run(ws, state, event)
-        if on_state_sync:
-            on_state_sync(state, event)
+            checkpoint = lambda: evidence.write_checkpoint(directory, state, view)
+        publish(event, checkpoint)
 
     def record_route(provider, model):
         state["route_scope"] = routing.route_scope(provider, model)
@@ -591,6 +634,40 @@ def execute_run(
         return event
 
     def run_backend(temp_dir):
+        if blind_review:
+            if not baseline:
+                raise WorkflowError("Cannot freeze review evidence without a workspace snapshot.")
+            subject = load_run(ws, review_of) if review_of else {}
+            if subject:
+                _ensure_reconcilable_chain([subject])
+            packet = review_packet(ws, baseline, subject, prompt, review_diff)
+            state.update(backend="app-server", activity="review")
+
+            def review_pid(pid, started):
+                state.update(child_pid=pid if started else None, last_child_pid=pid)
+                save("process_started" if started else None)
+
+            with codex_app_server.Client(ws.root_path, launcher, directory, cancel=cancel, on_pid=review_pid,
+                                         requested=requested, timeout=timeout, trace="minimal") as rpc:
+                result = codex_app_server.run_isolated_review(
+                    rpc, ws.root_path, packet, model=requested.get("model"), effort=requested.get("reasoning_effort"),
+                    verify_provider=lambda p: routing.verify_provider(ws.state_dir, p))
+            state.update(isolation_mode=result["isolation_mode"], last_turn_id=result["turn_id"],
+                         last_turn_status="completed", turn_accepted=True)
+            on_line({"type": "thread.started", "thread_id": result["thread_id"]})
+            refs = ({"review_diff_sha256": hashlib.sha256(review_diff.encode()).hexdigest()}
+                    if review_diff is not None else None)
+            check = evidence.record_check("review-" + run_id, "reviewed", baseline, capture(), refs)
+            if refs and check["validity"] == "fresh":
+                check["validity"] = "unknown"
+            check["review_path"] = str(directory / "review.json")
+            atomic_json(directory / "review.json", dict(result, check=check, source_run_id=review_of))
+            state["verified_checks"].append(check)
+            if subject:
+                append_check(ws, review_of, check)
+            (directory / "last-message.md").write_text(result["text"], encoding="utf-8")
+            on_line({"type": "turn.completed"})
+            return 0
         common = dict(ws=ws, state=state, save_fn=save, launcher=launcher, requested=requested,
                       artifact_dir=directory, prompt=prompt, on_line=on_line, timeout=timeout, cancel=cancel,
                       first_activity_timeout=first_activity_timeout, extra_env=isolated_temp_env(temp_dir, sandbox))
@@ -602,6 +679,7 @@ def execute_run(
                     extra_writable_roots=[str(temp_dir)] if temp_dir else None, record_route=record_route,
                     on_quota_warning=on_quota_warning, usage_baselines=_usage_baselines(prior),
                     on_notification=on_event, on_request=on_request, dynamic_tools=dynamic_tools, on_client=on_client,
+                    deferred_actions=deferred_actions,
                 )
             except codex_app_server.StartupUnavailable as exc:
                 if backend != "auto" or state["turn_pending"] or external or requires_server:
@@ -665,21 +743,33 @@ def execute_run(
         state.update(activity="idle", pending_actions=0, swarm=_swarm(view),
                      last_failed_command=view["last_failed_command"],
                      unresolved_commands=view["unresolved_commands"])
-        _write_summary(state, data, view)
-        save("run_" + state["status"])
-        if (auto_reconcile and state.get("failure_reason") == "timeout" and state["turn_pending"]
-                and state["active_turn_id"] and not cancel.is_set()):
-            try:
-                state = reconcile_run(ws, run_id, codex_cmd=launcher, timeout=25, on_state_sync=on_state_sync)
-                state["auto_reconciled"] = True
-                data = read_json(directory / "summary.json")
-                data["auto_reconciled"] = True
-                atomic_json(directory / "summary.json", data)
-                save("auto_reconcile_done")
-            except (WorkflowError, OSError, ValueError) as exc:
-                state["auto_reconcile_error"] = str(exc)
-                save("auto_reconcile_failed")
-        return state, data
+
+    # The durable terminal cursor itself can immediately trigger another
+    # writer. Publish it only after checkpoint, summary and lease release.
+    terminal_event = "run_" + state["status"]
+    publish(terminal_event, lambda: _write_summary(state, data, view))
+    if (auto_reconcile and state.get("failure_reason") == "timeout" and state["turn_pending"]
+            and state["active_turn_id"] and not cancel.is_set()):
+        try:
+            state = reconcile_run(ws, run_id, codex_cmd=launcher, timeout=25, on_state_sync=on_state_sync)
+            state["auto_reconciled"] = True
+            data = read_json(directory / "summary.json")
+            data["auto_reconciled"] = True
+            atomic_json(directory / "summary.json", data)
+            save("auto_reconcile_done")
+        except (WorkflowError, OSError, ValueError) as exc:
+            state["auto_reconcile_error"] = str(exc)
+            save("auto_reconcile_failed")
+    return state, data
+
+
+def review_packet(ws, before, source, requirement, diff=None, tests=None):
+    return {"requirement": requirement,
+            "diff": evidence.review_diff(ws, before, source) if diff is None else diff,
+            "test_evidence": current_checks(ws, source, before) if tests is None else tests,
+            "snapshot": {**evidence.snapshot_identity(before), "dirty_files": before["dirty_files"],
+                         "preexisting_dirty_files": source.get("preexisting_dirty_files", []),
+                         "delivery_files": source.get("delivery_files", [])}}
 
 
 def _swarm(view):

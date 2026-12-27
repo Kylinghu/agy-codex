@@ -15,7 +15,8 @@ import uuid
 
 SOURCE = Path(__file__).resolve().parent
 MARKER = "INSTALLATION.json"
-PAYLOAD = ("plugin.json", "README.md", "LICENSE", "install.py", "agents", "skills")
+PAYLOAD = ("plugin.json", "mcp_config.json", "README.md", "CHANGELOG.md", "LICENSE",
+           "install.py", "agents", "skills", "docs/wave1-runtime.md")
 
 
 def files(path):
@@ -57,6 +58,7 @@ def _owned(target):
         owned = False
     if not owned:
         raise ValueError("An existing directory was preserved; use its original installer or inspect it first: " + str(target))
+    return value
 
 
 def locations(home, project):
@@ -107,7 +109,9 @@ def _sync_in_place(stage, target):
 
 def install(*, home=None, project=None, uninstall=False):
     target, backup_root = locations(home, project)
-    _owned(target)
+    previous = _owned(target)
+    if _linked(backup_root):
+        raise ValueError("Linked backup directory was preserved: " + str(backup_root))
     result = {"installed": not uninstall, "changed": False, "plugin": str(target),
               "backup": None, "scope": "project" if project else "global"}
     if uninstall:
@@ -117,6 +121,8 @@ def install(*, home=None, project=None, uninstall=False):
             os.replace(target, backup)
             result.update(changed=True, backup=str(backup))
         return result
+    if sys.version_info < (3, 10) or not sys.executable or not Path(sys.executable).is_file():
+        raise ValueError("Install with a local Python 3.10+ interpreter.")
     manifest = json.loads((SOURCE/"plugin.json").read_text(encoding="utf-8"))
     if manifest.get("name") != "agy-codex" or not (SOURCE/"agents/agy-codex.md").is_file():
         raise ValueError("Keep install.py beside the supplied native plugin files.")
@@ -131,12 +137,23 @@ def install(*, home=None, project=None, uninstall=False):
             if source.is_dir():
                 shutil.copytree(source, stage/name, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
             else:
+                (stage/name).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(source, stage/name)
+        # Keep AGY path substitutions portable. The GUI may not inherit a shell's PATH.
+        config = stage/"mcp_config.json"
+        mcp = json.loads(config.read_text(encoding="utf-8"))
+        bridge = stage/"skills/agy-codex/scripts/bridge"
+        for name in ("mcp_server.py", "manager.py", "run_owner.py", "ipc.py", "views.py", "actions.py", "panel.html"):
+            if not (bridge/name).is_file():
+                raise ValueError(f"Incomplete plugin: missing bridge/{name}")
+        mcp["mcpServers"]["agy-codex"]["command"] = sys.executable
+        config.write_text(json.dumps(mcp, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         expected = files(stage)
-        if target.exists() and files(target) == expected:
+        marker = {"package": "agy-codex", "format": "antigravity-native-plugin",
+                  "version": manifest["version"], "files": expected}
+        if previous == marker and files(target) == expected:
             return result
-        (stage/MARKER).write_text(json.dumps({"package": "agy-codex", "format": "antigravity-native-plugin",
-                                            "version": manifest["version"], "files": expected}, indent=2), encoding="utf-8")
+        (stage/MARKER).write_text(json.dumps(marker, indent=2), encoding="utf-8")
         target.parent.mkdir(parents=True, exist_ok=True)
         in_place = False
         if target.exists():
@@ -148,6 +165,8 @@ def install(*, home=None, project=None, uninstall=False):
                     raise
                 # Antigravity Desktop on Windows holds a watcher handle on plugins/agy-codex,
                 # blocking top-level rename; back up by copy and sync contents in place.
+                if any(_linked(entry) for entry in target.rglob("*")):
+                    raise ValueError("Cannot sync a plugin containing links in place.")
                 shutil.copytree(target, backup)
                 in_place = True
         try:
@@ -160,8 +179,8 @@ def install(*, home=None, project=None, uninstall=False):
                 if in_place:
                     try:
                         _sync_in_place(backup, target)
-                    except OSError:
-                        pass
+                    except OSError as rollback:
+                        raise OSError(f"Restore failed. Original files saved at {backup}") from rollback
                 else:
                     os.replace(backup, target)
             raise
@@ -203,7 +222,7 @@ def main(argv=None):
               "AGY Codex 已安装。" if result["changed"] else "AGY Codex 已是当前版本。")
         print("插件位置：" + result["plugin"])
         if not args.uninstall:
-            print("在 Antigravity 的 Customizations → Installed 查看 AGY Codex，然后选择 agy-codex 主 Agent 和 当前宿主模型。")
+            print("在 Antigravity 的 Customizations → Installed 查看 AGY Codex，然后启用插件并选择 agy-codex 主 Agent。确认 MCP 工具 codex_inspect 可用。")
         if result["backup"]:
             print("原文件完整保留在：" + result["backup"])
     return 0

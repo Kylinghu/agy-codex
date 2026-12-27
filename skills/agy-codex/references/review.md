@@ -2,7 +2,13 @@
 
 从用户要求和原始证据出发，分别检查需求覆盖与工程质量。审查方法改编自 [Matt Pocock 的 code-review](upstream.md)，保留[原 MIT 许可](mattpocock-license.txt)。
 
-## 准备证据
+## 托管盲审
+
+用 `codex_submit` 传 `blind_review: true`（JSON 布尔值），prompt 只写原始需求和评判标准。可用 `review_of` 指定来源 RUN_ID，或用 `review_diff` 提供已冻结的差异文本。普通非 Git 目录用后者，传文本内容，勿将文件路径当作差异。先核对覆盖范围、敏感信息和截断情况。复审结论需按对应快照验收。
+
+提供外部 review_diff 时，托管复审记录其 SHA-256。工作区指纹无法单独证明外部差异与当前文件一致，检查有效性按 unknown 展示。指定旧 Run 分叉时，以该 Run 的最后一个已确认 Turn 为界。
+
+## CLI 准备证据
 
 在目标工作区调用 Skill 下的 `scripts/user_cli.py`。将下例的 `RUN_ID` 替换为被审 Run 的 ID，文件参数指向已核对的本地材料。也可以用 `--requirement "验收条件"` 代替 `--requirement-file`。
 

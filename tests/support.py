@@ -19,6 +19,7 @@ FAKE_EXEC = Path(__file__).with_name("fake_codex.py").resolve()
 sys.path.insert(0, str(SCRIPTS))
 
 import runtime
+from platform_windows import _long_path
 
 
 class OfflineCase(unittest.TestCase):
@@ -26,6 +27,9 @@ class OfflineCase(unittest.TestCase):
         temp = tempfile.TemporaryDirectory(prefix="agy-")
         self.addCleanup(temp.cleanup)
         self.tmp = Path(temp.name).resolve()
+        # Keep ordinary paths for the code under test. Cleanup must also
+        # traverse long Inbox claim and acknowledgment paths on Windows.
+        temp.name = _long_path(temp.name)
         self.state_root = self.tmp / "state"
         self.mutex_root = self.tmp / "mutex"
         self.global_cfg = self.tmp / "config.json"

@@ -3,7 +3,7 @@
   "name": "agy-codex",
   "displayName": "AGY Codex",
   "version": "1.0.0",
-  "description": "Wave 1 brings native Codex threads, image input, live run control, checkpoints and independent read-only review to Antigravity.",
+  "description": "Coordinate Codex from Antigravity with a live side panel, image-guided tasks, Host Actions, event notifications and independent blind review.",
   "author": {
     "name": "Kylinghu",
     "url": "https://github.com/Kylinghu"
@@ -20,7 +20,7 @@
   ],
   "suggestedPrompts": [
     "/agy-codex 根据这张截图修复布局错位，验证窄屏和宽屏显示。",
-    "/agy-codex 继续上次任务，先核对未完成的命令，再完成剩余验证。",
-    "/agy-codex 独立只读复审上次改动，对照原始需求和测试结果列出缺陷与证据缺口。"
+    "/agy-codex 在侧栏核对上次任务的待办和未完成命令，再继续验证。",
+    "/agy-codex 对上次改动做独立只读盲审，对照原始需求和测试结果列出缺陷与证据缺口。"
   ]
 }

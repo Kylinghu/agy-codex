@@ -16,6 +16,7 @@ import time
 import uuid
 
 from common import WorkflowError, _metadata_io, atomic_json, now, read_json
+from platform_windows import _long_path
 
 MAX_MESSAGE_LENGTH = 8192
 MAX_QUEUE_TURNS = 2
@@ -29,6 +30,12 @@ class InboxTarget:
     owner_id: str
     load_state: object
     save_state: object
+
+    def __post_init__(self):
+        # A window ID, message ID and atomic-write suffix add up to 90
+        # characters. Windows glob can silently miss a long pending path.
+        if os.name == "nt":
+            self.inbox_dir = Path(_long_path(self.inbox_dir))
 
 
 def open_window(target, state):

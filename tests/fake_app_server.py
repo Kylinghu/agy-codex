@@ -18,6 +18,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import subprocess
 import threading
 import uuid
 
@@ -226,7 +227,8 @@ class Server:
         if not ok:
             raise ValueError(f"unexpected reverse response for {msg['id']}")
         if not any(t is thread for t, _ in self.pending.values()):
-            self.finish(thread)
+            if not self.mode.get("hold_after_host"):
+                self.finish(thread)
 
     def begin(self, thread, rid, p, compact=False):
         mode = self.mode
@@ -262,6 +264,19 @@ class Server:
                 "primary": None, "planType": None, "secondary": {"usedPercent": 32}})
         for update in mode.get("quota_updates", []):
             self.notify("account/rateLimits/updated", **update)
+        if mode.get("spawn_child") and not thread["turns"]:
+            child = subprocess.Popen([sys.executable, "-B", "-c", "import time; time.sleep(120)"])
+            (Path.cwd() / "child.pid").write_text(str(child.pid))
+        if mode.get("host_calls") and not thread["turns"]:
+            reply(rid, {"turn": turn})
+            for call in mode["host_calls"]:
+                key = uid()
+                self.pending[key] = (thread, True)
+                emit(id=key, method="item/tool/call", params={**ids, "callId": uid(), **call})
+            return
+        if mode.get("hold_tool_reply") and p.get("toolOutput"):
+            self.active[tid]["pending_start"] = rid
+            return
         if mode.get("hold") and (not thread["turns"] or mode.get("hold_all")):
             if mode.get("hold_start_reply"):
                 self.active[tid]["pending_start"] = rid

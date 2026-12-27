@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "agy-codex": {
+      "command": "python",
+      "args": [
+        "-B", "-X", "utf8",
+        "${PLUGIN_ROOT}/skills/agy-codex/scripts/bridge/mcp_server.py",
+        "--data-dir", "${PLUGIN_DATA}"
+      ],
+      "env": {
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONNOUSERSITE": "1"
+      }
+    }
+  }
+}
