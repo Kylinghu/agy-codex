@@ -81,7 +81,7 @@ class McpProtocolTests(OfflineCase):
         fields = tools["codex_submit"]["inputSchema"]["properties"]
         self.assertEqual(fields["blind_review"]["type"], "boolean")
         self.assertEqual(fields["enable_host_actions"]["type"], "boolean")
-        self.assertEqual(set(fields["sandbox"]["enum"]), {"read-only", "workspace-write"})
+        self.assertEqual(set(fields["sandbox"]["enum"]), {"read-only", "workspace-write", "danger-full-access"})
         self.assertEqual(set(tools["codex_consult"]["inputSchema"]["properties"]),
                          {"run_id", "question", "effort", "allow_in_progress"})
         resource, = resources["result"]["resources"]
@@ -239,6 +239,13 @@ class McpProtocolTests(OfflineCase):
                                  status="fulfilled", name_override="host_request_decision")):
                 self.assertTrue(self.server.handle(request)["result"]["isError"], request)
             send.assert_not_called()
+        cfg_path = Path(os.environ["AGY_CODEX_CONFIG"])
+        cfg_path.write_text(json.dumps({"sandbox": "danger-full-access", "network": "enabled"}), encoding="utf-8")
+        with mock.patch.object(manager, "request", return_value={}) as send:
+            res = self.server.handle(call("codex_submit", prompt="x", sandbox="danger-full-access"))["result"]
+            self.assertFalse(res["isError"])
+            send.assert_called_once()
+        cfg_path.unlink()
 
     def test_panel_answers_only_existing_pending_requests_on_requested_run(self):
         args = {"run_id": "r", "request_id": "q", "result": "回复"}

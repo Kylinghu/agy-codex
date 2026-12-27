@@ -78,11 +78,16 @@ def _prior_settings(prior):
 
 
 def resolve_execution(*, codex=None, prior=None, profile=None, tier=None, tier_settings=None,
-                      configured=None, sandbox=None, network=None, timeout=None, trace=None,
+                      configured=None, configured_sandbox=None, configured_network=None,
+                      sandbox=None, network=None, timeout=None, trace=None,
                       max_subagents=None, subagent_effort=None, default_tier=None):
     """Resolve run settings. tier is explicit, default_tier names an implicit budget only."""
     if profile is not None and profile not in PROFILES:
         raise WorkflowError(f"Unknown execution profile: {profile}")
+    if configured_sandbox is not None:
+        validate_sandbox(configured_sandbox)
+    if configured_network is not None and configured_network not in NETWORK_MODES:
+        raise WorkflowError(f"Unknown network policy: {configured_network}")
     defaults = PROFILES.get(profile, {})
     inherited = _prior_settings(prior) if prior else {}
     # Configured plugin defaults are inherited. A named tier overrides those
@@ -100,12 +105,16 @@ def resolve_execution(*, codex=None, prior=None, profile=None, tier=None, tier_s
         provenance["sandbox"] = "explicit"
     elif prior is not None:
         sandbox = prior.get("sandbox")
-        if sandbox in (None, "danger-full-access"):
+        if sandbox is None or (sandbox == "danger-full-access" and configured_sandbox != "danger-full-access"):
             sandbox, provenance["sandbox"] = "read-only", "native"
         elif profile == "audit" and sandbox != "read-only":
             sandbox, provenance["sandbox"] = "read-only", "profile"
         else:
             provenance["sandbox"] = "inherited"
+    elif profile == "audit":
+        sandbox, provenance["sandbox"] = "read-only", "profile"
+    elif configured_sandbox is not None:
+        sandbox, provenance["sandbox"] = configured_sandbox, "configured"
     else:
         sandbox = defaults.get("sandbox", "workspace-write")
         provenance["sandbox"] = "profile" if profile else "native"
@@ -115,6 +124,8 @@ def resolve_execution(*, codex=None, prior=None, profile=None, tier=None, tier_s
         provenance["network"] = "explicit"
     elif prior and prior.get("network") is not None:
         network, provenance["network"] = prior["network"], "inherited"
+    elif configured_network is not None:
+        network, provenance["network"] = configured_network, "configured"
     else:
         network, provenance["network"] = "restricted", "native"
     if network not in NETWORK_MODES:
@@ -175,6 +186,12 @@ def load(root):
             if value["backend"] not in ("auto", "app-server", "exec"):
                 raise WorkflowError("backend must be auto, app-server, or exec.")
             result["backend"] = value["backend"]
+        if "sandbox" in value:
+            result["sandbox"] = validate_sandbox(value["sandbox"])
+        if "network" in value:
+            if value["network"] not in NETWORK_MODES:
+                raise WorkflowError(f"Unknown network policy: {value['network']}")
+            result["network"] = value["network"]
         if "routing" in value:
             if not isinstance(value["routing"], dict):
                 raise WorkflowError("routing must be an object.")

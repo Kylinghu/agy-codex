@@ -117,7 +117,7 @@ SUBMIT = {
     "cwd": ID, "prompt": STRING, "resume": ID, "handoff_from": ID, "fork_from": ID,
     "blind_review": BOOL, "review_of": ID, "review_diff": STRING,
     "worktree": ID, "images": PATHS, "profile": _choice(config.PROFILES),
-    "sandbox": _choice(("read-only", "workspace-write")), "network": _choice(config.NETWORK_MODES),
+    "sandbox": _choice(config.SANDBOX_MODES), "network": _choice(config.NETWORK_MODES),
     "enable_host_actions": BOOL,
     "trace": _choice(config.TRACE_MODES), "model": ID, "effort": ID, "provider": ID, "tier": ID,
     "timeout": POSITIVE, "objective_id": ID, "max_subagents": POSITIVE, "subagent_effort": ID,
@@ -206,6 +206,10 @@ def call_tool(data_dir, tool, arguments):
             return manager.request(data_dir, "inspect", {})
         if "cwd" in args or args.keys().isdisjoint({"resume", "fork_from", "handoff_from", "review_of"}):
             args["cwd"] = str(Path(args.get("cwd", ".")).expanduser().resolve())
+        if args.get("sandbox") == "danger-full-access":
+            cfg = config.load(Path(args.get("cwd", ".")))
+            if cfg.get("sandbox") != "danger-full-access":
+                raise ValueError("danger-full-access requires sandbox='danger-full-access' in AGY Codex config.json")
     method = "inspect" if name == "panel_snapshot" else name.removeprefix("codex_")
     return manager.request(data_dir, method, args)
 

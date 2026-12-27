@@ -471,7 +471,8 @@ def execute_run(
     settings = config.resolve_execution(
         codex=codex, prior={} if external else prior, profile=profile, tier=tier,
         tier_settings=tier_settings, default_tier=policy["default_tier"],
-        configured=cfg["codex"], sandbox=sandbox, network=network,
+        configured=cfg["codex"], configured_sandbox=cfg.get("sandbox"),
+        configured_network=cfg.get("network"), sandbox=sandbox, network=network,
         timeout=timeout, trace=trace, max_subagents=max_subagents, subagent_effort=subagent_effort,
     )
     requested = settings["codex_requested"]

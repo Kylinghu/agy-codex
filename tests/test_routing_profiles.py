@@ -103,6 +103,27 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(explicit["sandbox"], "danger-full-access")
         self.assertEqual(explicit["provenance"]["sandbox"], "explicit")
 
+    def test_configured_full_access_applies_to_writes_but_keeps_audit_and_readonly_safe(self):
+        for profile in (None, "quick-fix", "deep-build"):
+            run = config.resolve_execution(profile=profile, configured_sandbox="danger-full-access",
+                                           configured_network="enabled")
+            self.assertEqual(run["sandbox"], "danger-full-access")
+            self.assertEqual(run["network"], "enabled")
+            self.assertEqual(run["provenance"]["sandbox"], "configured")
+            self.assertEqual(run["provenance"]["network"], "configured")
+        audit = config.resolve_execution(profile="audit", configured_sandbox="danger-full-access",
+                                         configured_network="enabled")
+        self.assertEqual(audit["sandbox"], "read-only")
+        self.assertEqual(audit["provenance"]["sandbox"], "profile")
+        resumed_ro = config.resolve_execution(prior={"sandbox": "read-only"},
+                                              configured_sandbox="danger-full-access")
+        self.assertEqual(resumed_ro["sandbox"], "read-only")
+        self.assertEqual(resumed_ro["provenance"]["sandbox"], "inherited")
+        resumed_full = config.resolve_execution(prior={"sandbox": "danger-full-access"},
+                                                configured_sandbox="danger-full-access")
+        self.assertEqual(resumed_full["sandbox"], "danger-full-access")
+        self.assertEqual(resumed_full["provenance"]["sandbox"], "inherited")
+
     def test_invalid_options_fail_early(self):
         for key, value in (("profile", "build"), ("network", "automatic"), ("trace", "verbose"),
                            ("sandbox", "unsafe"), ("timeout", 0), ("max_subagents", -1),

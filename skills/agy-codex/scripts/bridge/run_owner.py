@@ -149,7 +149,7 @@ class Owner:
                                               ("provider", "model_provider")) if args.get(k)}
         keys = ("resume", "handoff_from", "fork_from", "blind_review", "review_of", "review_diff",
                 "tier", "profile", "network", "images", "max_subagents", "subagent_effort", "timeout", "trace")
-        if args.get("sandbox") in ("read-only", "workspace-write"):
+        if args.get("sandbox") in ("read-only", "workspace-write", "danger-full-access"):
             keys += ("sandbox",)
         runtime.execute_run(
             self.ws, prompt, run_id=self.rid, codex=codex, codex_cmd=launcher, backend_override="app-server",
