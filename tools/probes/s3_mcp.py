@@ -68,7 +68,7 @@ def probe(plugin):
             if (resource["uri"] != uri or resource["mimeType"] != "text/html;profile=mcp-app"
                     or resource["_meta"]["ui"]["prefersBorder"] is not False):
                 raise RuntimeError("Incorrect MCP App resource declaration")
-        html = (plugin / "skills/agy-codex/scripts/bridge/panel.html").read_text(encoding="utf-8")
+        html = (plugin / "skills/agy-codex/scripts/bridge/panel.html").read_bytes().decode("utf-8")
         if not html.strip() or content["text"] != html or content["uri"] != uri:
             raise RuntimeError("Installed panel differs from returned MCP resource")
         version = init["serverInfo"]["version"]
