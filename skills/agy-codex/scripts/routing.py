@@ -377,15 +377,17 @@ def update_quota(params, state_dir, launcher, requested, *, resuming_account_thr
     return _status(data, catalog, requested, resuming_account_thread)
 
 
-def refresh_quota(rpc, state_dir, launcher, requested, *, resuming_account_thread=False):
+def refresh_quota(rpc, state_dir, launcher, requested, *, resuming_account_thread=False, timeout=5):
     """Refresh the account snapshot without changing or extending the model cache."""
     try:
-        rates = rpc.call("account/rateLimits/read", {}, timeout=5)
-    except (OSError, ValueError, RuntimeError):
+        rates = rpc.call("account/rateLimits/read", {}, timeout=timeout)
+        if not isinstance(rates, dict) or quota_status(_rates(rates))["level"] == "unknown":
+            return None
+        data = _observe(rates, state_dir, launcher, sparse=False)
+        catalog = cached_catalog(state_dir, launcher=launcher) or {}
+        return _status(data, catalog, requested, resuming_account_thread)
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError):
         return None
-    data = _observe(rates, state_dir, launcher, sparse=False)
-    catalog = cached_catalog(state_dir, launcher=launcher) or {}
-    return _status(data, catalog, requested, resuming_account_thread)
 
 
 def _read_rates(rpc, discovery, warnings):

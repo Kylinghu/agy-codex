@@ -44,7 +44,8 @@ class ViewTests(unittest.TestCase):
         for parent, child in (("root", "child"), ("child", "leaf")):
             activity.feed({"method": "item/completed", "params": {"threadId": parent, "item": {
                 "type": "collabAgentToolCall", "id": child + "-spawn", "tool": "spawnAgent",
-                "receiverThreadIds": [child], "model": "small", "reasoningEffort": "low"}}})
+                "receiverThreadIds": [child], "model": "small", "reasoningEffort": "low",
+                "prompt": "UI · 负责 SECRET"}}})
         activity.feed(dict(kind="command", thread_id="leaf", id="bad", command="pytest -k SECRET",
                            completed=True, exit_code=1, aggregated_output="trace" * 900 + "END"))
         activity.feed(dict(kind="command", thread_id="child", id="active", command="python build.py"))
@@ -57,6 +58,8 @@ class ViewTests(unittest.TestCase):
                      observed_total={"input_tokens": 23}, coverage="observed_threads")
         self.write("round-usage.json", {"usage": usage, "latest": {"secret": True}})
         self.state.update(usage={"input_tokens": 20}, swarm={"agents": []},
+                          subagent_effort="high", max_subagents=3,
+                          provenance={"subagent_effort": "explicit", "max_subagents": "profile"},
                           quota={"level": "warning", "primary_used_percent": 92,
                                  "secondary_used_percent": 0, "primary_resets_at": 200,
                                  "trend": {"confidence": "medium", "estimated_runway_mins": 8}})
@@ -72,10 +75,16 @@ class ViewTests(unittest.TestCase):
         self.assertEqual(data["swarm"]["primary_thread"]["thread_id"], "root")
         self.assertEqual(data["swarm"]["agents"][1]["parent_thread_id"], "child")
         self.assertEqual(data["swarm"]["agents_peak"], 2)
+        self.assertEqual(data["swarm"]["agents"][1]["role"], "UI")
+        self.assertEqual(data["spawn_efforts"], {"low": 2})
+        self.assertEqual(data["provenance"], self.state["provenance"])
+        self.assertEqual((data["subagent_effort"], data["max_subagents"]), ("high", 3))
         self.assertEqual(data["commands"]["failed"], 1)
         self.assertEqual(data["commands"]["active"][0]["item_id"], "active")
         self.assertEqual(data["commands"]["unresolved"], [])
         failure = data["recent_failure"]
+        self.assertEqual(failure["last_failure_at"], data["swarm"]["agents"][1]["last_failure_at"])
+        self.assertEqual(failure["successes_since_failure"], 0)
         self.assertEqual((failure["thread_id"], failure["exit_code"]), ("leaf", 1))
         self.assertTrue(failure["output_tail"].endswith("END"))
         self.assertLessEqual(len(failure["output_tail"]), 2048)
@@ -85,6 +94,7 @@ class ViewTests(unittest.TestCase):
         self.state.update(status="unknown", activity="idle", turn_pending=True,
                           result_kind="partial", next_action="reconcile", failure_reason="timeout")
         self.write("progress.json", dict(running=True, elapsed_seconds=200, commands_running=1,
+                                         stage="waiting_host_action", agents_active=1, agents=[{"status": "active"}],
                                          active_commands=[{"item_id": "unfinished"}]))
         self.write("summary.json", dict(status="completed", revision=99, activity="idle"))
         (self.run / "last-message.md").write_text("partial progress", encoding="utf-8")
@@ -92,7 +102,9 @@ class ViewTests(unittest.TestCase):
         self.assertEqual((data["status"], data["revision"]), ("unknown", 7))
         self.assertTrue(data["turn_pending"])
         self.assertFalse(data["progress"]["running"])
-        self.assertEqual(data["progress"]["stage"], "idle")
+        self.assertEqual(data["progress"]["stage"], "unknown")
+        self.assertEqual(data["swarm"]["agents_active"], 0)
+        self.assertEqual(data["swarm"]["agents"][0]["status"], "unknown")
         self.assertEqual(data["elapsed_seconds"], 2)
         self.assertEqual(data["commands"]["running"], 0)
         self.assertEqual(data["commands"]["active"], [])
@@ -131,10 +143,29 @@ class ViewTests(unittest.TestCase):
         self.write("host-actions.json", {"requests": history + [question]})
         self.state.update(pending_actions=1, activity="waiting_host_action")
         data = views.detail(self.state)
-        self.assertEqual(data["requests"][0], question)
+        self.assertEqual(data["requests"][0], dict(question, blocking=True))
         self.assertEqual(data["pending_actions"], 1)
         self.assertLessEqual(len(data["requests"]), 12)
         self.assertNotIn("PRIVATE", json.dumps(data))
+
+    def test_async_timeout_and_newer_live_quota(self):
+        self.state.update(async_host_actions=2, pending_actions=2, quota={"observed_at": 10})
+        self.write("host-actions.json", {"requests": [
+            dict(request_id=str(flag), status="pending", delivery="async", arguments={"blocking": flag})
+            for flag in (True, False)]})
+        self.write("progress.json", dict(stage="waiting_host_action", quota={"observed_at": 20},
+                                         observed_files=[str(self.cwd / "event.py")]))
+        data = views.detail(self.state)
+        self.assertEqual(data["async_host_actions"], 2)
+        self.assertEqual(data["progress"]["stage"], "worker")
+        self.assertEqual(data["quota"]["observed_at"], 20)
+        self.assertEqual(data["observed_files"][0]["path"], "event.py")
+        self.assertEqual([(r["delivery"], r["blocking"]) for r in data["requests"]],
+                         [("async", True), ("async", False)])
+
+    def test_spawn_distribution_is_bounded_and_not_inferred_from_configuration(self):
+        self.state.update(subagent_effort="persistent", spawn_efforts={"max": 1, "ultra": 2, "SECRET": 4})
+        self.assertEqual(views.detail(self.state)["spawn_efforts"], {"max": 1, "ultra": 2})
 
     def test_large_decision_keeps_full_request_id_and_marks_the_preview(self):
         request_id = "x" * 300
@@ -197,6 +228,7 @@ class ViewTests(unittest.TestCase):
         data = views.detail(self.state)
         self.assertEqual(data["delivery_files"], [{"path": name, "uri": (self.cwd / name).as_uri()}])
         self.assertEqual(data["workspace_delta_files"][1]["path"], "other")
+        self.assertEqual([r["path"] for r in data["observed_files"]], ["ignored"])
         self.assertEqual(data["snapshot_status"], "partial")
         self.state.update(cwd="D:/Demo Dir", delivery_files=["sub/f#.py"])
         self.assertEqual(views.detail(self.state)["delivery_files"][0]["uri"],

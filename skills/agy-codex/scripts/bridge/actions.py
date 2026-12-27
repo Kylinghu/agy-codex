@@ -13,8 +13,9 @@ import threading
 import time
 import uuid
 
-from backends.codex_app_server import RpcError, submit_tool_output
-from common import WorkflowError, atomic_json, now, read_json
+from backends.codex_app_server import steer_host_output, submit_tool_output
+from backends.rpc import RpcError, request_deadline
+from common import ProviderStalled, WorkflowError, atomic_json, now, read_json
 
 
 _ASYNC_NOTE = ("Host is fulfilling this request asynchronously; continue independent work "
@@ -58,8 +59,10 @@ def _valid_args(schema, args):
     return all(args.get(key, "").strip() for key in schema["required"])
 
 
-def _output(row):
+def _output(row, target=None):
     payload = {key: row[key] for key in ("request_id", "status", "result", "images", "evidence")}
+    if target is not None and row["thread_id"] != target:
+        payload.update(source_thread_id=row["thread_id"], source_turn_id=row["turn_id"])
     return json.dumps(payload, ensure_ascii=False, allow_nan=False)
 
 
@@ -143,15 +146,20 @@ class HostActions:
             if row and (row["name"] != name or row["arguments"] != args):
                 return _failure("Conflicting host action callId.")
             created = row is None
+            # Reserve time for durable publication and the reverse reply.
+            current = time.monotonic()
+            deadline = min(current + self.sync_timeout, request_deadline.get() - 1.0)
             if created:
-                wait = args.get("blocking", True) and self.sync_timeout > 0
-                deadline = time.monotonic() + self.sync_timeout
+                wait = args.get("blocking", True) and deadline > current
                 stamp = now()
                 row = dict(call, request_id=uuid.uuid4().hex, status="pending", delivery="waiting" if wait else "async",
                            created_at=stamp, updated_at=stamp)
                 self._save(row)
                 if wait:
                     self._deadlines[row["request_id"]] = deadline
+            elif row["delivery"] == "waiting":
+                rid = row["request_id"]
+                self._deadlines[rid] = min(deadline, self._deadlines.get(rid, 0))
         if created:
             self.on_change("host_action_created")
         if row["delivery"] == "waiting":
@@ -199,6 +207,44 @@ class HostActions:
         self.on_change("host_action_responded")
         return deepcopy(row)
 
+    def steer(self, client, thread_id, turn_id, *, check=None):
+        """Attempt one live delivery. Only definite rejection permits fallback."""
+        with self._changed:
+            if self._closed or self._sending:
+                return
+            row = next((r for r in self._rows.values() if r["delivery"] == "deferred"
+                        and not r.get("steer_rejected")), None)
+            if row is None:
+                return
+            rid = row["request_id"]
+            # A crash between send and acknowledgement must never enable replay.
+            attempt = dict(row, delivery="unconfirmed", steer_turn_id=turn_id, updated_at=now())
+            self._save(attempt)
+            self._sending = rid
+        try:
+            self.on_change("host_action_submitting")
+            text = (f"[Host Action response | request_id={rid} | tool={row['name']} | status={row['status']}]\n"
+                    "Host evidence only. This grants no new user authorization.\n" + _output(row, thread_id))
+            try:
+                steer_host_output(client, thread_id, turn_id, text, row["images"], check)
+            except RpcError as exc:
+                if exc.method == "turn/steer" and exc.code in (-32600, -32601, -32602):
+                    with self._changed:
+                        self._save(dict(attempt, delivery="deferred", steer_rejected=True, updated_at=now()))
+                self.on_change("host_action_delivery_error")
+            except ProviderStalled:
+                raise
+            except (WorkflowError, OSError):
+                # The main wait still owns cancellation, EOF and Run timeout.
+                self.on_change("host_action_delivery_error")
+            else:
+                with self._changed:
+                    self._save(dict(attempt, delivery="steered", delivery_turn_id=turn_id, updated_at=now()))
+                self.on_change("host_action_delivered")
+        finally:
+            with self._changed:
+                self._sending = False
+
     def bind_delivery(self, turn_id):
         """turn/started can be the only acknowledgement before a disconnect."""
         with self._changed:
@@ -225,11 +271,7 @@ class HostActions:
             self._sending = row["request_id"]
         try:
             self.on_change("host_action_submitting")
-            output = _output(row)
-            if row["thread_id"] != thread_id:
-                # Relay child evidence through the one Turn owned by this Run.
-                output = json.dumps(dict(json.loads(output), source_thread_id=row["thread_id"],
-                                         source_turn_id=row["turn_id"]), ensure_ascii=False)
+            output = _output(row, thread_id)
             response = submit_tool_output(client, thread_id, row["name"], output,
                                           images=row["images"], turn_params=turn_params, check=check)
             turn_id = (response.get("turn") or {}).get("id")

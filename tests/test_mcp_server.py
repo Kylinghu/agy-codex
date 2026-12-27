@@ -9,7 +9,7 @@ import sys
 from unittest import mock
 
 from support import FAKE_APP, OfflineCase, SCRIPTS
-from bridge import ipc, manager, mcp_server as mcp
+from bridge import ipc, manager, mcp_server as mcp, views
 
 
 SERVER = SCRIPTS / "bridge" / "mcp_server.py"
@@ -183,6 +183,34 @@ class McpProtocolTests(OfflineCase):
         self.assertEqual(summary["revision"], 11)
         self.assertIn("界面", summary["last_message"])
 
+    def test_resource_summary_precedes_history_and_distinguishes_spawn_effort(self):
+        row = {"run_id": "r", "usage": {"observed_total": {"input_tokens": 143828191,
+               "cached_input_tokens": 140000000, "output_tokens": 400000},
+               "descendant_threads": {"input_tokens": 93060863}},
+               "progress": {"context": {"estimated_utilization": .685}},
+               "quota": {"primary_used_percent": 82, "primary_observed_at": 970,
+                         "secondary_used_percent": 0, "observed_at": 990},
+               "subagent_effort": "persistent", "max_subagents": 6,
+               "provenance": {"subagent_effort": "explicit", "max_subagents": "profile", "model": "native"},
+               "spawn_efforts": {"high": 6}, "last_message": "报告" * 5000}
+        row = views.detail(dict(row, status="running", cwd=str(self.tmp), isolation_mode="test",
+                                text=row["last_message"]))
+        with mock.patch.object(mcp.time, "time", return_value=1000):
+            text = mcp.tool_result({"selected": row, "runs": [{"run_id": "界" * 150}] * 10})["content"][0]["text"]
+        self.assertLessEqual(len(text.encode()), 4096)
+        result = json.loads(text)
+        self.assertNotIn("run_ids", result)
+        self.assertIn("报告", result["last_message"])
+        self.assertEqual(result["usage"], {"input_m": 143.8282, "cached_m": 140, "output_m": .4,
+                                           "subagent_input_m": 93.0609})
+        self.assertEqual(result["context"], {"context_pct": 68.5})
+        self.assertEqual(result["quota"], {"quota_used_pct": 82, "quota_age_s": 30,
+                                           "secondary_used_pct": 0, "secondary_age_s": 10})
+        for key in ("subagent_effort", "max_subagents", "spawn_efforts"):
+            self.assertEqual(result[key], row[key])
+        self.assertEqual(result["provenance"], {"subagent_effort": "explicit", "max_subagents": "profile"})
+        self.assertEqual(mcp._summary(dict(row, quota_applies=False))["quota"], {"quota_applies": False})
+
     def test_result_limit_includes_escaping_and_multibyte_text(self):
         large = '中"\\\n' * 130000
         for value in ({"runs": [], "selected": {"run_id": "r", "revision": 5, "tail": [large]}},
@@ -208,6 +236,7 @@ class McpProtocolTests(OfflineCase):
                  "consult"),
                 ("codex_respond", {"run_id": "r", "request_id": "q", "status": "declined"}, "respond"),
                 ("codex_control", {"run_id": "r", "action": "compact"}, "control"),
+                ("codex_control", {"run_id": "r", "action": "reconcile"}, "control"),
                 ("panel_action", {"action": "refresh"}, "inspect"),
                 ("panel_action", {"action": "refresh", "run_id": "r"}, "inspect"),
                 ("panel_action", {"action": "steer", "run_id": "r", "text": "更新", "images": ["图.png"]},
@@ -229,6 +258,9 @@ class McpProtocolTests(OfflineCase):
                             call("codex_submit", blind_review="true"), call("codex_submit", enable_host_actions=1),
                             call("codex_submit", timeout=True), call("codex_submit", images=[{}]),
                             call("codex_respond", run_id="r", request_id="q", status="completed"),
+                            call("codex_control", run_id="r", action="reconcile", text=""),
+                            call("codex_control", run_id="r", action="reconcile", images=[]),
+                            call("codex_control", action="reconcile"),
                             call("codex_control", action="kill"), call("panel_action", action="kill"),
                             call("panel_action", action="compact", run_id="r"),
                             call("panel_action", action="submit", prompt="x"),

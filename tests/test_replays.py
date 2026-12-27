@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -95,7 +96,7 @@ class ReplayTests(unittest.TestCase):
                 root = Path(tmp)
                 tid = MANIFEST[name]["primary_thread_id"]
                 replies = iter(events(name))
-                client = SimpleNamespace(argv=["replay"])
+                client = SimpleNamespace(argv=["replay"], stop=threading.Event())
                 resumed = name in ("vision-2", "vision-3")
                 state = {"sandbox": "read-only", "network": "restricted", "trace": "normal",
                          "provenance": {}, "status": "running", "queue_turns": 0, "evidence_refs": [],

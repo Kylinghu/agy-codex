@@ -87,7 +87,7 @@ def _measure(path, meta):
     return {"files": files, "bytes": size, "age_seconds": max(0, int(time.time() - newest))}
 
 
-def _keep_reason(path, ws, locks, residual_runs):
+def _keep_reason(path, ws, locks, residual_runs, *, expected=None):
     if "error" in locks:
         return "unknown_registry"
     if runtime._mutex_base().is_relative_to(path):
@@ -108,6 +108,8 @@ def _keep_reason(path, ws, locks, residual_runs):
             if not isinstance(record, dict) or _process_state(record.get("host"), record.get("pid")) != "inactive":
                 return "active_or_unknown_owner"
             run_id = record.get("run_id")
+            if expected and (run_id != expected["run_id"] or record["pid"] != expected.get("owner_pid")):
+                return "mismatched_owner"
             need_run = False
         if not run_id:
             return "unknown_owner"
@@ -122,6 +124,8 @@ def _keep_reason(path, ws, locks, residual_runs):
         run = runtime.load_run(ws, run_id) if ws else None
     except FileNotFoundError:
         run = None
+    if run is None and expected:
+        return "unknown_owner"
     if run is None:
         return "unknown_owner" if need_run else None
     if (not isinstance(run, dict) or run.get("run_id") != run_id or run.get("host") != socket.gethostname()
@@ -138,6 +142,38 @@ def _keep_reason(path, ws, locks, residual_runs):
         if _process_state(run["host"], pid, process_group=os.name != "nt") != "inactive":
             return "active_or_unknown_child"
     return None
+
+
+def _remove_checked(root, path, meta):
+    current = path.lstat()
+    if (not os.path.samestat(meta, current) or meta.st_mtime_ns != current.st_mtime_ns
+            or _is_link(current) or _is_link(root.lstat())):
+        return {"skipped": "changed"}
+    return platform._rmtree_force(path)
+
+
+def cleanup_orphan(ws, state):
+    """Target one dead owner's scratch directory. Never scan or trust arbitrary saved paths."""
+    if (state.get("status") not in ("completed", "failed", "interrupted") or state.get("turn_pending")
+            or not state.get("temp_dir") or state.get("cleanup_status") == "cleaned"):
+        return {}
+    root = runtime.plugin_state_root() / "run-temp"
+    name = Path(state["temp_dir"]).name
+    path = root / name
+    if not re.fullmatch("[0-9a-f]{10}", name) or str(path) != state["temp_dir"]:
+        return {}
+    try:
+        if _is_link(root.lstat()):
+            return {}
+        meta = path.lstat()
+    except FileNotFoundError:
+        return dict(cleanup_status="cleaned", residual_count=0, first_error_type=None)
+    if _is_link(meta) or not stat.S_ISDIR(meta.st_mode):
+        return {}
+    if _keep_reason(path, ws, _locks(), dict, expected=state):
+        return {}
+    result = _remove_checked(root, path, meta)
+    return {} if "skipped" in result else result
 
 
 def _run_temp(ws, locks, clean):
@@ -180,13 +216,8 @@ def _run_temp(ws, locks, clean):
             if reason:
                 item["skipped"] = reason
                 continue
-            current = path.lstat()
-            if (not os.path.samestat(meta, current) or meta.st_mtime_ns != current.st_mtime_ns
-                    or _is_link(current) or _is_link(root.lstat())):
-                item["skipped"] = "changed"
-                continue
-            item.update(platform._rmtree_force(path))
-            result["cleaned"] += int(item["cleanup_status"] == "cleaned")
+            item.update(_remove_checked(root, path, meta))
+            result["cleaned"] += int(item.get("cleanup_status") == "cleaned")
         except (OSError, ValueError, runtime.WorkflowError) as exc:
             item.update(skipped="inspection_failed", first_error_type=type(exc).__name__)
     return result
@@ -252,7 +283,7 @@ def _check_git(cwd, report):
     if git:
         try:
             p = subprocess.run([git, "--version"], capture_output=True, text=True,
-                               encoding="utf-8", errors="replace", timeout=10)
+                               encoding="utf-8", errors="replace", timeout=10, **platform.hidden_subprocess_kwargs())
             report["git_version"] = p.stdout.strip()[:150]
             checks["git_invocation"] = p.returncode == 0
             if p.returncode:
@@ -296,7 +327,7 @@ def _check_codex(codex_cmd, report):
         for name, args in (("version", ["--version"]), ("login", ["login", "status"]),
                            ("exec_help", ["exec", "--help"]), ("resume_help", ["exec", "resume", "--help"])):
             p = subprocess.run([*launcher, *args], capture_output=True, text=True,
-                               encoding="utf-8", errors="replace", timeout=20)
+                               encoding="utf-8", errors="replace", timeout=20, **platform.hidden_subprocess_kwargs())
             text = p.stdout + p.stderr
             passed = p.returncode == 0
             if name == "version":

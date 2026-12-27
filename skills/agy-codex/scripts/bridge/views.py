@@ -10,6 +10,7 @@ import time
 import evidence
 import workspace
 from common import WorkflowError
+from progress import SPAWN_EFFORTS
 
 
 _MAX_JSON = 1024 * 1024
@@ -48,6 +49,8 @@ def overview(state):
         "run_id", "status", "activity", "started_at", "updated_at", "objective_id", "thread_id")}
     row.update(workspace=state.get("cwd") or state.get("workspace"),
                revision=state.get("revision", 0), pending_actions=state.get("pending_actions", 0))
+    if "async_host_actions" in state:
+        row["async_host_actions"] = state["async_host_actions"] if row["status"] == "running" else 0
     return row
 
 
@@ -161,8 +164,10 @@ def _requests(data):
     history = [r for r in reversed(rows) if r.get("status") != "pending"]
     result = []
     for item in (pending + history)[:12]:
-        row = _fields(item, ("request_id", "name", "status"), 1024)
+        row = _fields(item, ("request_id", "name", "status", "delivery", "blocking"), 1024)
         args = item.get("arguments", {})
+        if isinstance(_object(args).get("blocking"), bool):
+            row.setdefault("blocking", args["blocking"])
         encoded = json.dumps(args, ensure_ascii=False)
         row["arguments"] = args if len(encoded) <= 2048 else {"truncated": True, "preview": encoded[:2048]}
         result.append(row)
@@ -206,6 +211,7 @@ def _thread(value, running):
         return None
     item = _fields(value, (
         "thread_id", "parent_thread_id", "spawn_item_id", "status", "model", "effort",
+        "role", "last_failure_at", "successes_since_failure",
         "commands_total", "commands_running", "commands_failed"))
     item["last_command"] = _command(value.get("last_command"))
     if not running:
@@ -229,6 +235,10 @@ def _activity(facts, progress, running):
     unresolved = _rows(facts.get("unresolved_commands", progress.get("unresolved_commands")))
     if not running:
         commands["running"] = 0
+        swarm["agents_active"] = 0
+        for agent in swarm["agents"]:
+            if agent.get("status") == "active":
+                agent["status"] = "interrupted" if facts.get("status") == "interrupted" else "unknown"
         if progress.get("running") and "unresolved_commands" not in facts:
             unresolved = active
         active = []
@@ -240,7 +250,13 @@ def _activity(facts, progress, running):
     failure = facts.get("last_failed_command", progress.get("last_failed_command"))
     if running:
         failure = progress.get("last_failed_command") or failure
-    return swarm, commands, _command(failure, 2048)
+    failure = _command(failure, 2048)
+    if failure:
+        for thread in [swarm["primary_thread"], *swarm["agents"]]:
+            if thread and thread.get("thread_id") == failure.get("thread_id"):
+                failure.update(_fields(thread, ("last_failure_at", "successes_since_failure")))
+                break
+    return swarm, commands, failure
 
 
 def detail(state):
@@ -265,8 +281,10 @@ def detail(state):
                               "last_heartbeat_at", "last_snapshot_at"))
     info.setdefault("stage", row["activity"])
     info.setdefault("last_snapshot_at", facts.get("last_snapshot_at"))
-    if not running and progress.get("running"):
-        info.update(stage=row["activity"], remaining_seconds=None)
+    if not running:
+        info.update(stage=row["status"], remaining_seconds=None)
+    elif info["stage"] == "waiting_host_action" or row["activity"] == "waiting_host_action":
+        info["stage"] = row["activity"]
     info.update(running=running, elapsed_seconds=elapsed)
     info["recent_files"] = [s[:512] for s in _rows(progress.get("recent_files"))[-3:] if isinstance(s, str)]
     context = progress.get("context") or facts.get("context")
@@ -277,6 +295,18 @@ def detail(state):
     if running or not usage:
         usage = _object(read("round-usage.json")).get("usage") or usage
     swarm, commands, failure = _activity(facts, progress, running)
+    efforts = progress.get("spawn_efforts", facts.get("spawn_efforts"))
+    row["spawn_efforts"] = {key: count for key, count in _object(efforts).items()
+                            if key in SPAWN_EFFORTS and type(count) is int and count > 0}
+    row["provenance"] = _fields(_object(facts.get("provenance")), (
+        "model", "effort", "sandbox", "network", "timeout", "subagent_effort", "max_subagents"))
+    quota = facts.get("quota") or facts.get("quota_warning")
+    live_quota = _object(progress.get("quota"))
+    live_time = live_quota.get("observed_at")
+    saved_time = _object(quota).get("observed_at")
+    if live_quota and (not quota or (running and isinstance(live_time, (int, float))
+                                    and (not isinstance(saved_time, (int, float)) or live_time >= saved_time))):
+        quota = live_quota
     checks = facts.get("verified_checks") or ([facts["check"]] if facts.get("check") else [])
     row["checks"], row["checks_as_of"] = _checks(checks, row["workspace"])
     # Do not export prompt.txt, which can include the injected handoff and evidence packet.
@@ -287,14 +317,14 @@ def detail(state):
         message = facts["text"][:4096]
     row.update(
         elapsed_seconds=elapsed, timeout_seconds=facts.get("timeout_seconds"), progress=info,
-        usage=_usage(usage), quota=_quota(facts.get("quota") or progress.get("quota") or facts.get("quota_warning")),
+        usage=_usage(usage), quota=_quota(quota),
         swarm=swarm, commands=commands, recent_failure=failure,
         requests=_requests(read("host-actions.json") or state.get("requests")),
         tail=_tail(directory), last_message=message, original_prompt=original,
     )
     row.update(_fields(facts, (
         "result_kind", "turn_pending", "snapshot_status", "last_snapshot_at", "quota_applies",
-        "enable_host_actions", "ended_at",
+        "enable_host_actions", "ended_at", "subagent_effort", "max_subagents",
         "blind_review", "review_of", "source_run_id", "isolation_mode", "turn_id", "last_turn_id",
         "last_turn_status", "active_turn_id", "continued_from", "handed_off_from", "forked_from",
         "fork_source_thread_id", "profile", "sandbox", "network", "exit_code",
@@ -302,8 +332,11 @@ def detail(state):
     if row["status"] != "completed":
         row.update(_fields(facts, ("failure_reason", "error", "next_action"), 1200))
     row["file_counts"] = {}
-    for key in ("delivery_files", "workspace_delta_files"):
+    for key in ("delivery_files", "workspace_delta_files", "observed_files"):
         paths = _rows(facts.get(key))
+        if key == "observed_files" and (running or key not in facts) and "observed_files" in progress:
+            paths = evidence.observed_paths(row["workspace"] or ".", (
+                path for path in _rows(progress[key]) if isinstance(path, str) and "\0" not in path))
         row["file_counts"][key] = len(paths)
         row[key] = _files(paths, row["workspace"])
     return row

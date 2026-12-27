@@ -136,6 +136,43 @@ class HostActionsTests(unittest.TestCase):
         self.actions.respond(rid, "declined", "no authorization")
         self.assertEqual([r["request_id"] for r in self.actions.deferred()], [rid])
 
+    def test_reverse_watchdog_shortens_sync_wait_and_beats_timeout(self):
+        with Client(self.root, [sys.executable, "-B", "-X", "utf8", "-c", PEER], self.root,
+                    timeout=8, on_request=self.actions.on_request) as client:
+            for key, duration in (("short", 1.2), ("immediate", .7)):
+                client.request_timeout = duration
+                reply, = client.call("reverse", [request(key)])
+                row = self.actions.pending()[-1]
+                self.assertEqual(reply["result"], accepted(row["request_id"]))
+                self.assertEqual(row["delivery"], "async")
+        self.assertEqual(self.events.count("host_action_deferred"), 1)
+
+    def test_ambiguous_steer_never_replayed_after_restart(self):
+        for index, result in enumerate(({"turnId": "wrong"}, OSError("lost"), TimeoutError(),
+                                        RpcError("turn/steer", {"code": -32603}))):
+            rid = self.submit_async(request(str(index), blocking=False))
+            self.actions.respond(rid, "declined", "no")
+            client = mock.Mock()
+            client.call.side_effect = [result]
+            self.actions.steer(client, "thread", "turn")
+            restored = HostActions(self.root, self.changed)
+            restored.steer(client, "thread", "turn")
+            self.assertIsNone(restored.deliver(client, "thread"))
+            self.assertEqual(client.call.call_count, 1)
+            self.assertEqual(self.rows()[-1]["delivery"], "unconfirmed")
+
+    def test_rejected_steer_only_allows_native_fallback(self):
+        rid = self.submit_async(request(blocking=False))
+        self.actions.respond(rid, "fulfilled", "A")
+        client = mock.Mock()
+        client.call.side_effect = [RpcError("turn/steer", {"code": -32600}), {"turn": {"id": "next"}}]
+        self.actions.steer(client, "thread", "turn")
+        self.actions = HostActions(self.root, self.changed)
+        self.actions.steer(client, "thread", "turn")
+        self.actions.deliver(client, "thread")
+        self.assertEqual([c.args[0] for c in client.call.call_args_list], ["turn/steer", "turn/start"])
+        self.assertEqual(self.rows()[0]["delivery"], "delivered")
+
     def test_offline_app_server_releases_original_turn_before_deferred_output(self):
         peer = Path(__file__).resolve().with_name("fake_app_server.py")
         call = {"tool": "host_capture_ui", "arguments": {"target": "panel", "blocking": False}}

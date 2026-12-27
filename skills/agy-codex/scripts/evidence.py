@@ -109,7 +109,8 @@ def write_checkpoint(directory, state, activity):
     path = Path(directory) / "checkpoint.json"
     checkpoint = {k: state[k] for k in (
         "run_id", "thread_id", "active_turn_id", "last_turn_id", "turn_pending",
-        "status", "activity", "pending_actions", "failure_reason", "error", "next_action",
+        "status", "activity", "pending_actions", "async_host_actions", "failure_reason", "error", "next_action",
+        "spawn_efforts", "subagent_effort", "max_subagents", "provenance", "cleanup_status", "residual_count",
         "revision", "event_revisions", "host_results", "owner_pid", "child_pid", "cwd", "workspace_key",
         "objective_id", "evidence_refs", "context", "usage", "quota", "quota_warning",
         "last_snapshot_at", "snapshot", "snapshot_status", "git_snapshot_error", "result_kind",

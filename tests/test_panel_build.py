@@ -76,6 +76,11 @@ class PanelBuildTests(unittest.TestCase):
         self.assertIsNone(re.search(forbidden, self.script))
         self.assertNotIn("export{", self.script)
 
+    def test_history_starts_collapsed_and_has_bounded_output(self):
+        history, = [attrs for attrs in self.doc.attrs("details") if attrs.get("id") == "history"]
+        self.assertNotIn("open", history)
+        self.assertRegex(self.style, r"#historyText[^{]*\{[^}]*max-height:[^}]*overflow: auto")
+
     def test_host_callbacks_registered_before_connect(self):
         source = (SRC / "panel.js").read_text(encoding="utf-8")
         self.assertTrue(self.script.endswith(source))

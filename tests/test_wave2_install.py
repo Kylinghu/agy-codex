@@ -38,7 +38,7 @@ class Wave2InstallTests(OfflineCase):
         self.assertFalse((root.parent.parent / "mcp_config.json").exists())
         marker = load(root / self.inst.MARKER)
         self.assertEqual(marker["files"], self.inst.files(root))
-        self.assertEqual(marker["version"], "1.0.0")
+        self.assertEqual(marker["version"], "1.1.0")
         self.assertEqual(marker["version"], load(root / "plugin.json")["version"])
         self.assertIn("assets/logo.svg", marker["files"])
         for name in ("panel.html", "mcp_server.py", "manager.py"):
@@ -55,6 +55,15 @@ class Wave2InstallTests(OfflineCase):
                              "codex_respond", "codex_consult", "wait RUN_ID --after", "CLI 兜底",
                              "Git", "images", "blind_review", "collaboration.md", "recovery.md"):
                     self.assertIn(term, body)
+        references = root / "skills/agy-codex/references"
+        recovery = (references / "recovery.md").read_text(encoding="utf-8")
+        self.assertNotIn("--timeout 600", recovery)
+        self.assertIn('action="reconcile"', recovery)
+        for path in (references.parent / "SKILL.md", references / "collaboration.md"):
+            guidance = path.read_text(encoding="utf-8")
+            for term in ('effort="high"', 'subagent_effort="medium"', "max_subagents=3",
+                         "timeout > effort > profile", "turn/steer"):
+                self.assertIn(term, guidance)
         for doc in root.rglob("*.md"):
             body = doc.read_text(encoding="utf-8")
             for link in re.findall(r"\]\(([^)]+)\)", body):

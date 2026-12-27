@@ -1,5 +1,5 @@
 // App and the host helpers are module-local bindings from tools/build_panel.py.
-const app = new App({name: "AGY Codex", version: "1.0.0"}, {}, {webMcpBridge: false});
+const app = new App({name: "AGY Codex", version: "1.1.0"}, {}, {webMcpBridge: false});
 const byId = id => document.getElementById(id);
 const show = (id, visible) => { byId(id).hidden = !visible; };
 const lines = input => input.value.split(/\r?\n/).map(path => path.trim()).filter(Boolean);
@@ -60,14 +60,19 @@ function timestamp(value) {
     minute: "2-digit", second: "2-digit", hour12: false});
 }
 
+function asynchronous(req) {
+  // A synchronous request may have timed out since it was created.
+  return req.delivery ? req.delivery !== "waiting" : (req.blocking ?? req.arguments?.blocking) === false;
+}
+
 function stateLabel(run) {
-  if (run.status === "running" && (run.activity === "waiting_host_action" || run.pending_actions > 0)) {
-    return ["Waiting Host Action", "warning"];
+  if (run.status === "running" && run.activity === "waiting_host_action") {
+    return ["等待宿主 · 同步阻塞", "warning"];
   }
   return ({
-    running: ["Running", "info"], active: ["运行中", "info"],
-    completed: ["Completed", "success"], failed: ["Failed", "danger"],
-    interrupted: ["Interrupted", "warning"], unknown: ["Unknown", "warning"]
+    running: ["运行中", "info"], active: ["运行中", "info"],
+    completed: ["已完成", "success"], failed: ["失败", "danger"],
+    interrupted: ["已中断", "warning"], unknown: ["状态未确认", "warning"]
   })[run.status] ?? [run.status || "—", ""];
 }
 
@@ -77,6 +82,10 @@ function renderHeader(run) {
   const [label, cls] = stateLabel(run);
   put("status", label);
   byId("status").className = cls;
+  const count = run.async_host_actions ?? run.requests?.filter(r => r.status === "pending" && asynchronous(r)).length;
+  show("asyncNote", run.status === "running" && count > 0);
+  put("asyncNote", "有 " + format(count) + " 条异步宿主待办" +
+    (run.activity === "waiting_host_action" ? "" : "，任务仍在推进"));
   const total = run.timeout_seconds;
   const elapsed = run.elapsed_seconds;
   put("elapsed", duration(elapsed) + (total > 0 ? " / " + duration(total) : ""));
@@ -98,7 +107,9 @@ function commandText(cmd) {
 function renderTree(run) {
   const {swarm = {}, commands = {}, progress = {}} = run;
   const agents = swarm.agents || [];
-  put("activity", [progress.stage || run.activity, run.status === "running" && commands.running
+  const stage = progress.stage || run.activity;
+  const stageLabel = ({worker: "", waiting_host_action: "同步等待", wrapping_up: "收尾中"})[stage] ?? stage;
+  put("activity", [run.status === "running" ? stageLabel : "", run.status === "running" && commands.running
     ? commands.running + " 条命令执行中" : ""].filter(Boolean).join(" · "));
   const active = commands.active || [];
   const pending = commands.unresolved || [];
@@ -110,7 +121,7 @@ function renderTree(run) {
   show("reply", run.last_message);
   put("message", run.last_message || "");
 
-  changed("tree", [run.run_id, run.status, swarm, active.map(c => c.command)], tree => {
+  changed("tree", [run.run_id, run.status, swarm, active.map(c => [c.thread_id, c.command])], tree => {
     const current = new Map(active.map(c => [c.thread_id, c]));
     const visited = new Set();
     const thread = (data, title) => {
@@ -120,7 +131,12 @@ function renderTree(run) {
       name.title = data.thread_id || "";
       const stats = node("small", status + " · " + format(data.commands_total) + " 条命令");
       const heading = line(name, stats);
-      if (data.commands_failed) heading.append(node("small", data.commands_failed + " 失败", "tone danger"));
+      if (data.commands_failed) {
+        const count = node("small", data.commands_failed + " 次异常", data.status === "failed" ? "tone danger" : "muted");
+        if (data.last_failure_at) count.title = "最近 " + timestamp(data.last_failure_at) +
+          " · 此后本线程成功 " + format(data.successes_since_failure) + " 次";
+        heading.append(count);
+      }
       box.append(heading);
       const cmd = current.get(data.thread_id) || data.last_command;
       if (cmd?.command) {
@@ -137,14 +153,14 @@ function renderTree(run) {
     const group = node("details");
     group.open = tree.firstChild == null || tree.run !== run.run_id || tree.lastChild.open !== false;
     tree.run = run.run_id;
-    group.append(node("summary", "子代理 " + agents.length +
+    group.append(node("summary", "子代理 " + agents.length + " · 完成 " + agents.filter(a => a.status === "completed").length +
       (run.status === "running" ? " · 活跃 " + format(swarm.agents_active) : "")));
     function add(agent, parent, depth) {
       if (visited.has(agent)) return;
       visited.add(agent);
       const label = agent.model || agent.thread_id?.slice(-8) || "代理 " + (agents.indexOf(agent) + 1);
       const branch = node("div", "", depth < 4 ? "branch" : "");
-      branch.append(thread(agent, [label, agent.effort].filter(Boolean).join(" · ")));
+      branch.append(thread(agent, agent.role || [label, agent.effort].filter(Boolean).join(" · ")));
       parent.append(branch);
       if (agent.thread_id) {
         for (const child of agents) {
@@ -190,12 +206,29 @@ function renderResources(run) {
   const ctx = run.progress?.context || {};
   const quota = run.quota || {};
   const trend = quota.trend || {};
-  put("total", tokens(usage.observed_total || usage) + " tokens");
+  const observed = usage.observed_total || usage;
+  const sum = observed.input_tokens + observed.output_tokens;
+  const cache = observed.input_tokens > 0 && finite(observed.cached_input_tokens)
+    ? (100 * observed.cached_input_tokens / observed.input_tokens).toFixed(1) + "%" : "—";
+  put("total", "累计 " + (sum >= 1e6 ? (sum / 1e6).toFixed(2) + "M" : tokens(observed)) + " Token");
+  byId("total").title = tokens(observed) + " Token";
+  const actual = Object.entries(run.spawn_efforts || {}).map(([level, n]) => level + " × " + n);
+  const settings = [run.subagent_effort, run.max_subagents ? "并发上限 " + run.max_subagents : ""].filter(Boolean);
+  show("scheduling", actual.length || settings.length || usage.primary_thread || usage.descendant_threads);
+  changed("allocation", [usage, settings, actual], box => {
+    box.replaceChildren();
+    if (usage.primary_thread || usage.descendant_threads) {
+      box.append(line(node("span", "主线程 " + tokens(usage.primary_thread)),
+        node("span", "子线程 " + tokens(usage.descendant_threads))));
+    }
+    if (settings.length) box.append(node("div", "子代理配置 · " + settings.join(" · ")));
+    if (actual.length) box.append(node("div", "实际启动 · " + actual.join(" · ")));
+  });
   changed("resources", [usage, ctx, quota, run.quota_applies], box => {
     const ratio = ctx.estimated_utilization ?? (ctx.model_context_window && finite(ctx.last_input_tokens)
       ? ctx.last_input_tokens / ctx.model_context_window : null);
-    box.replaceChildren(line(node("span", "主线程  " + tokens(usage.primary_thread)),
-      node("span", "子线程  " + tokens(usage.descendant_threads))),
+    const cacheRow = line(node("span", "输入缓存占比"), node("span", cache, "mono"));
+    box.replaceChildren(cacheRow,
       meter("上下文", finite(ratio) ? ratio * 100 : null,
         format(ctx.last_input_tokens) + " / " + format(ctx.model_context_window)));
     if ((run.quota_applies ?? quota.quota_applies) === false) {
@@ -208,18 +241,20 @@ function renderResources(run) {
     }
     for (const key of ["primary", "secondary"]) {
       const mins = quota[key + "_window_duration_mins"];
+      if (!finite(quota[key + "_used_percent"]) && !mins) continue;
       const span = mins ? (mins % 1440 === 0 ? mins / 1440 + " 天" :
         mins % 60 === 0 ? mins / 60 + " 小时" : mins + " 分钟") : key === "primary" ? "主窗口" : "次窗口";
-      box.append(meter("账号额度 · " + span + "已用", quota[key + "_used_percent"],
-        "观测于 " + timestamp(quota[key + "_observed_at"] || quota.observed_at)));
+      const when = timestamp(quota[key + "_observed_at"] || quota.observed_at);
+      const label = mins === 10080 ? "周额度已用" : span + "额度已用";
+      box.append(meter(label + " · 观测于 " + when, quota[key + "_used_percent"]));
     }
     if (quota.ordinary_usage_allowed === false) box.append(node("strong", "常规额度不可用", "tone danger"));
     const rate = trend.burn_percent_per_min;
     const left = trend.estimated_runway_mins;
     const burn = finite(rate) ? "消耗 " + rate + "%/分钟" : "暂无消耗趋势";
     const confidence = ({high: "高", medium: "中", low: "低"})[trend.confidence] || "未知";
-    box.append(node("small", [burn, finite(left) ? "预计可用 " + left + " 分钟" : "",
-      "可信度" + confidence, "观测于 " + timestamp(quota.observed_at || quota.primary_observed_at)]
+    if (finite(rate) || finite(left)) box.append(node("small", [burn, finite(left) ? "预计可用 " + left + " 分钟" : "",
+      "可信度" + confidence]
       .filter(Boolean).join(" · ")));
   });
 }
@@ -232,7 +267,8 @@ function renderEvidence(run) {
     return line(node("code", check.check_id), node("span", check.result ?? "—"),
       node("span", check.freshness || "unknown", "tag " + tone));
   })));
-  for (const [id, key, label] of [["delivery", "delivery_files", "交付文件"], ["delta", "workspace_delta_files", "工作区变更"]]) {
+  for (const [id, key, label] of [["delivery", "delivery_files", "交付文件"],
+    ["delta", "workspace_delta_files", "工作区净变化"], ["observed", "observed_files", "事件观测"]]) {
     const files = run[key] || [];
     const count = run.file_counts?.[key] ?? files.length;
     put(id + "Title", label + " · " + (count > files.length ? files.length + "/" : "") + count);
@@ -282,12 +318,12 @@ async function share(message, attach) {
 }
 
 function requestCard(runId, req) {
-  const card = node("article", "", "notice warning");
+  const card = node("details");
   const args = req.arguments || {};
   const title = requestNames[req.name] || req.name;
   const info = node("details");
   info.append(node("summary", "请求详情"), node("pre", req.request_id + "\n" + JSON.stringify(args, null, 2)));
-  card.append(node("strong", "待处理 · " + title),
+  card.append(node("summary"),
     node("div", args.question || args.reason || args.preview || req.name), info);
   const result = node("textarea");
   result.rows = 2;
@@ -339,19 +375,41 @@ function renderAlerts(run) {
     }
   }
   for (const req of pending) {
-    if (cards.has(req.request_id)) continue;
-    const card = requestCard(run.run_id, req);
-    byId("requests").append(card);
-    cards.set(req.request_id, card);
+    let card = cards.get(req.request_id);
+    const asyncAction = asynchronous(req);
+    if (!card) {
+      card = requestCard(run.run_id, req);
+      card.open = !asyncAction;
+      byId("requests").append(card);
+      cards.set(req.request_id, card);
+    }
+    // Retain drafts and focus across a timeout transition.
+    card.className = asyncAction ? "notice info" : "notice warning";
+    const label = asyncAction ? "异步待办" : req.delivery === "waiting" ? "同步等待" : "待处理";
+    const title = label + " · " + (requestNames[req.name] || req.name);
+    if (card.firstChild.textContent !== title) card.firstChild.textContent = title;
   }
-  const failure = [run.failure_reason || run.error, commandText(run.recent_failure),
-    run.next_action].filter(Boolean).join("\n");
+  const stopped = run.status === "failed" || run.status === "interrupted";
+  const failure = [run.failure_reason || run.error, run.next_action].filter(Boolean).join("\n");
+  const urgent = stopped || (run.activity === "waiting_host_action" && failure);
+  byId("failure").className = urgent ? "notice danger" : "notice warning";
+  put("failureTitle", stopped ? "任务" + stateLabel(run)[0] : "任务提示");
   put("failureText", failure);
-  show("failure", failure);
+  show("failure", stopped || failure);
+  const recent = run.recent_failure;
+  const failed = run.commands?.failed;
+  show("history", recent || failed);
+  const age = finite(recent?.last_failure_at) ? Math.max(0, Math.floor(Date.now() / 1000 - recent.last_failure_at)) : null;
+  const when = age == null ? "" : age >= 3600 ? timestamp(recent.last_failure_at) :
+    (age >= 60 ? Math.floor(age / 60) + "分" : "") + age % 60 + "秒前";
+  put("historyTitle", "历史命令异常" + (failed ? " " + failed + " 次" : "") + (when ? " · 最近 " + when : ""));
+  put("historyText", [recent?.successes_since_failure > 0
+    ? "此后同线程有 " + recent.successes_since_failure + " 条命令成功" : "",
+    commandText(recent) || "未记录命令详情"].filter(Boolean).join("\n"));
   const partial = run.pending_actions > pending.length;
   show("pendingCount", partial);
   if (partial) put("pendingCount", "待办 " + run.pending_actions + " · 当前显示 " + pending.length);
-  show("alerts", pending.length || partial || failure);
+  show("alerts", pending.length || partial || stopped || failure);
 }
 
 let selected = null;
@@ -377,7 +435,7 @@ function selectRun(id) {
   [byId("text").value, byId("images").value] = drafts.get(id) || ["", ""];
   byId("attachments").open = !!byId("images").value;
   byId("scroll").scrollTop = 0;
-  for (const id of ["commands", "logs", "reply", "changes"]) byId(id).open = false;
+  for (const id of ["commands", "logs", "reply", "changes", "observations", "history", "scheduling"]) byId(id).open = false;
   byId("deliveries").open = true;
   feedback("");
   show("overview", false);

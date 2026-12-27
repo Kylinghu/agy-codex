@@ -107,6 +107,10 @@ progress::-moz-progress-bar { background: var(--tone, var(--info)); }
 .notice { padding: 10px; background: var(--tint); border-radius: 6px;
   border-inline-start: 3px solid var(--stroke); }
 .notice strong { color: var(--tone); }
+.notice > summary { color: var(--tone); font-weight: 600; padding-block: 0; }
+.notice > summary + div, #asyncNote { margin-top: 5px; }
+#history { border-top: 1px solid var(--line); margin-top: 6px; }
+#historyText, #failureText { max-height: min(12rem, 20vh); overflow: auto; }
 .notice + .notice, #requests:not(:empty) + .notice { margin-top: 8px; }
 .notice textarea, .notice .line { margin-top: 8px; }
 pre, #message { margin: 5px 0; white-space: pre-wrap; max-height: 25vh; overflow: auto;
@@ -120,7 +124,7 @@ summary::marker { color: var(--muted); font-size: 10px; }
 .thread code { display: block; margin-top: 3px; color: var(--muted);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .thread code:hover, .thread code:focus { white-space: pre-wrap; }
-#resources { display: grid; gap: 9px; }
+#resources { display: grid; gap: 6px; }
 #resources .line, #checks .line { gap: 4px 8px; }
 #resources .line { font-size: 12px; }
 #resources progress { margin-top: 4px; }

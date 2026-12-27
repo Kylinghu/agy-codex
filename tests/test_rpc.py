@@ -5,17 +5,20 @@ from types import SimpleNamespace
 import json
 from pathlib import Path
 import queue
+import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "agy-codex" / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 from backends.rpc import Client, Interrupted, RpcError, StartupUnavailable, WorkflowError, should_trace
+from backends.rpc import request_deadline
 
 
 PEER = r'''
@@ -120,6 +123,17 @@ class TransportTests(unittest.TestCase):
         self.assertFalse(rpc.reader.is_alive() or rpc.writer.is_alive())
         self.assertTrue(all(s.closed for s in (rpc.err, rpc.trace, rpc.p.stdin, rpc.p.stdout)))
 
+    def test_stdio_launch_preserves_group_and_hides_windows_gate(self):
+        with mock.patch("backends.rpc.subprocess.Popen", wraps=subprocess.Popen) as launch:
+            with self.client() as rpc:
+                self.assertTrue(rpc.call("info", {})[1])
+                options = launch.call_args.kwargs
+                if sys.platform == "win32":
+                    self.assertTrue(options["creationflags"] & subprocess.CREATE_NEW_PROCESS_GROUP)
+                    self.assertTrue(options["creationflags"] & subprocess.CREATE_NO_WINDOW)
+                else:
+                    self.assertTrue(options["start_new_session"])
+
     def test_legacy_initialization_and_startup_error(self):
         with self.client("legacy") as rpc:
             init, ready, _ = rpc.call("info", {})
@@ -210,6 +224,17 @@ class TransportTests(unittest.TestCase):
             self.assertFalse(worker.is_alive())
 
         return handler, finish
+
+    def test_reverse_deadline_is_frozen_before_grace_extension(self):
+        def handler(event):
+            rpc.deadline += 30
+            return request_deadline.get()
+        with self.client(on_request=handler) as rpc:
+            rpc.request_timeout = 35
+            original = rpc.deadline
+            response, = rpc.call("reverse", [{"method": "item/tool/call", "id": 13}])
+            self.assertEqual(response["result"], original)
+            self.assertEqual(request_deadline.get(), float("inf"))
 
     def test_reverse_timeout_returns_one_error_and_discards_late_result(self):
         handler, finish = self.blocked_handler()

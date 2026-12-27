@@ -22,6 +22,16 @@ import workspace
 
 
 class IsolatedTest(unittest.TestCase):
+    def test_hidden_subprocess_flags_and_git_propagation(self):
+        with mock.patch.object(platform, "_is_windows", return_value=False):
+            self.assertEqual(platform.hidden_subprocess_kwargs(), {})
+        with (mock.patch.object(platform, "_is_windows", return_value=True),
+              mock.patch.object(subprocess, "CREATE_NO_WINDOW", 0x08000000, create=True),
+              mock.patch.object(subprocess, "run") as launch):
+            launch.return_value.returncode = 0
+            workspace.git(self.project, "--version")
+            self.assertEqual(launch.call_args.kwargs["creationflags"], 0x08000000)
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

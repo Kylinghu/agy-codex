@@ -1,6 +1,7 @@
 """Multiplexed Codex App Server stdio transport (one JSON object per line)."""
 from __future__ import annotations
 
+from contextvars import ContextVar
 import json
 import os
 from pathlib import Path
@@ -10,7 +11,12 @@ import threading
 import time
 
 from common import VERSION, Interrupted, WorkflowError
-from platform_windows import WindowsJob, gated_command, stop_process
+from platform_windows import WindowsJob, gated_command, hidden_subprocess_kwargs, stop_process
+
+
+# Absolute watchdog limit for the current reverse callback. Run grace cannot
+# extend an already armed timer. Keep this metadata off the wire and trace.
+request_deadline = ContextVar("request_deadline", default=float("inf"))
 
 
 class StartupUnavailable(WorkflowError):
@@ -104,7 +110,9 @@ class Client:
         try:
             gated = os.name == "nt"
             argv = gated_command(self.argv) if gated else self.argv
-            opts = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if gated else {"start_new_session": True}
+            opts = hidden_subprocess_kwargs() if gated else {"start_new_session": True}
+            if gated:
+                opts["creationflags"] = opts.get("creationflags", 0) | subprocess.CREATE_NEW_PROCESS_GROUP
             env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
             env.update(self.extra_env)
             self.p = subprocess.Popen(argv, cwd=self.cwd, env=env, stdin=subprocess.PIPE,
@@ -231,6 +239,7 @@ class Client:
                 self.outgoing.put((None, None, body))
 
         def invoke():
+            token = request_deadline.set(limit)
             try:
                 result = handler(event) if handler and not self.cancel.is_set() else None
                 if result is not None:
@@ -243,8 +252,12 @@ class Client:
                     reply(error={"code": -32601, "message": "Unsupported server request"})
             except Exception:
                 reply(error={"code": -32603, "message": "Server request handler failed"})
+            finally:
+                request_deadline.reset(token)
 
-        duration = min(self.request_timeout, max(0.0, self.deadline - time.monotonic()))
+        current = time.monotonic()
+        limit = min(self.deadline, current + self.request_timeout)
+        duration = max(0.0, limit - current)
         timer = threading.Timer(duration, reply, kwargs={"error": {"code": -32000, "message": "Handler timeout"}})
         timer.daemon = True
         with self._lock:

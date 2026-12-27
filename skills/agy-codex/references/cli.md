@@ -21,9 +21,11 @@ Set-Location 'D:\projects\example'
 & $PYTHON $CLI wait RUN_ID --after REV --notify-on escalation,done --data-dir DIR --json
 ```
 
-使用 MCP 返回的 data_dir 和 revision。也可用 `--cwd DIR` 核对工作区，或用 `--timeout SEC` 限制本次等待。退出码 0 表示收到事件，2 表示参数或 Run 错误，3 表示超时或通道故障。任务成败以 run_status 为准。结束观察者不会取消任务。详见[恢复流程](recovery.md)。
+使用 MCP 返回的 data_dir 和 revision。默认无限等待，先检查返回的 event。也可用 `--cwd DIR` 核对工作区，或用 `--timeout SEC` 限制本次等待。退出码 0 表示收到事件，2 表示参数或 Run 错误，3 表示超时或通道故障。任务成败以 run_status 为准。结束观察者不会取消任务。详见[恢复流程](recovery.md)。
 
 ### 工作区与授权
+
+所有子命令前后都可传 `--data-dir DIR`，本次调用优先于 `AGY_CODEX_STATE_DIR`。未指定工作区的 `status --run RUN_ID` 先查该目录的 run-index.json，未收录则查当前目录。
 
 工作区命令支持 `--cwd PATH`（别名 `--repo`）。在 Git 子目录内，任务作用于工作树根。用 `--worktree PATH` 选择宿主已准备好的独立工作树根目录。相同或父子重叠的工作区互斥写入，独立的兄弟工作树可以并行。查询和续跑时指向原工作区。
 

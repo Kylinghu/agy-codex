@@ -15,6 +15,7 @@ if str(SCRIPTS) not in sys.path:
 
 from backends import codex_app_server as app
 from backends.rpc import Client, RpcError, StartupUnavailable
+from bridge.actions import HostActions
 from common import WorkflowError
 import inbox
 from progress import Activity
@@ -76,6 +77,40 @@ class AppServerTests(unittest.TestCase):
                        requested or {"model": "fixture-model", "reasoning_effort": "persistent"},
                        self.out, self.target, "Inspect", lambda _: None, projector=self.activity,
                        on_notification=self.notifications.append, timeout=5, **kwargs)
+
+    def test_periodic_and_final_quota_reads_preserve_observation_on_timeout(self):
+        self.mode(hold=True)
+        clock = mock.Mock()
+        clock.monotonic.return_value = 0
+        reads = []
+        original_call, original_wait = Client.call, Client.wait
+
+        def call(client, method, params, **kwargs):
+            if method == "account/rateLimits/read":
+                reads.append(clock.monotonic())
+                if len(reads) == 3:
+                    raise TimeoutError("meter unavailable")
+                return {"rateLimits": {"primary": {"usedPercent": 10 * len(reads)}}}
+            return original_call(client, method, params, **kwargs)
+
+        def wait(client, predicate, tick):
+            client.deadline += 500
+            for second in (15, 225, 240, 255, 480):
+                clock.monotonic.return_value = second
+                tick()
+            self.assertEqual(self.state["quota"]["primary_used_percent"], 20)
+            clock.monotonic.return_value = 500
+            client.call("turn/steer", {"threadId": self.state["thread_id"],
+                        "expectedTurnId": self.state["active_turn_id"], "input": app._inputs("finish")})
+            original_wait(client, predicate, tick=tick)
+
+        with (mock.patch.object(app, "time", clock), mock.patch.object(Client, "call", call),
+              mock.patch.object(Client, "wait", wait)):
+            self.assertEqual(self.run_backend(), 0)
+        self.assertEqual(reads, [0, 240, 480, 500])
+        self.assertEqual(self.state["quota"]["primary_used_percent"], 40)
+        saved = json.loads((self.ws.state_dir / "quota-cache.json").read_bytes())
+        self.assertEqual(saved["data"]["timestamps"]["observed_at"], self.state["quota"]["observed_at"])
 
     def test_initialize_catalog_account_and_command_without_turn(self):
         self.mode(command_result={"exitCode": 7, "stdout": "工具", "stderr": "fixture stderr"})
@@ -221,6 +256,93 @@ class AppServerTests(unittest.TestCase):
         self.assertEqual(steer["input"], [{"type": "text", "text": "look again"}, image])
         self.assertEqual(steer["expectedTurnId"], self.state["last_turn_id"])
         self.assertEqual(inbox.history(self.target)[0]["status"], "turn_completed")
+
+    def host_response(self):
+        self.events = []
+        actions = HostActions(self.out, self.events.append)
+        image = self.out / "panel.png"
+        image.write_bytes(b"ui")
+        reply = actions.on_request({"id": 17, "method": "item/tool/call", "params": {
+            "threadId": "child", "turnId": "child-turn", "tool": "host_capture_ui",
+            "arguments": {"target": "panel", "blocking": False}}})
+        rid = reply["structuredContent"]["request_id"]
+        actions.respond(rid, "fulfilled", "captured", [image], {"origin": "host"})
+        return actions
+
+    def test_live_host_response_steers_with_source_and_image_once(self):
+        self.mode(hold=True)
+        actions = self.host_response()
+        row, = actions.deferred()
+        self.assertEqual(self.run_backend(deferred_actions=actions), 0)
+        self.assertEqual(len(self.calls("turn/start")), 1)
+        steer, = self.calls("turn/steer")
+        self.assertEqual(steer["expectedTurnId"], self.state["last_turn_id"])
+        text, image = steer["input"]
+        self.assertEqual(image, {"type": "localImage", "path": row["images"][0]})
+        header, note, payload = text["text"].split("\n")
+        self.assertEqual(header, f"[Host Action response | request_id={row['request_id']} | "
+                         "tool=host_capture_ui | status=fulfilled]")
+        self.assertIn("no new user authorization", note)
+        self.assertEqual(json.loads(payload), dict(source_thread_id="child", source_turn_id="child-turn",
+                         **{k: row[k] for k in ("request_id", "status", "result", "images", "evidence")}))
+        saved, = json.loads(actions.path.read_text(encoding="utf-8"))["requests"]
+        self.assertEqual(saved["delivery"], "steered")
+        self.assertEqual(saved["delivery_turn_id"], self.state["last_turn_id"])
+        self.assertEqual(self.events.count("host_action_delivered"), 1)
+
+    def test_stale_steer_falls_back_once_and_preserves_report_even_on_reconcile(self):
+        report = "完整验收报告" * 200
+        self.mode(hold=True, stale_steer=True, final_text=report, receipt_text="ok")
+        actions = self.host_response()
+        self.assertEqual(self.run_backend(deferred_actions=actions), 0)
+        self.assertEqual(len(self.calls("turn/steer")), 1)
+        _, fallback = self.calls("turn/start")
+        self.assertEqual(json.loads(fallback["toolOutput"]["output"])["source_thread_id"], "child")
+        self.assertEqual(self.state["queue_turns"], 1)
+        self.assertEqual(self.state["delivery_turns"], [self.state["last_turn_id"]])
+        self.assertEqual(self.events.count("host_action_delivered"), 1)
+        last = self.out / "last-message.md"
+        self.assertEqual(last.read_text(encoding="utf-8"), report)
+        self.assertEqual((self.out / "delivery-1.md").read_text(encoding="utf-8"), "ok")
+        self.state.update(turn_pending=True, active_turn_id=self.state["last_turn_id"])
+        app.reconcile_run(self.ws, self.state, self.out, self.target, codex_cmd=LAUNCHER, timeout=5)
+        self.assertEqual(last.read_text(encoding="utf-8"), report)
+
+    def test_steer_lost_after_completion_keeps_outcome_without_replay(self):
+        self.mode(hold=True, disconnect_after_completion=True, final_text="delivery")
+        actions = self.host_response()
+        self.assertEqual(self.run_backend(deferred_actions=actions), 0)
+        self.assertEqual((self.out / "last-message.md").read_text(encoding="utf-8"), "delivery")
+        self.assertEqual(len(self.calls("turn/start")), 1)
+        saved, = json.loads(actions.path.read_text(encoding="utf-8"))["requests"]
+        self.assertEqual(saved["delivery"], "unconfirmed")
+        self.assertFalse(actions.deferred())
+        self.assertNotIn("host_action_delivered", self.events)
+
+    def test_delivery_timeout_before_binding_preserves_report(self):
+        last = self.out / "last-message.md"
+        last.write_text("report", encoding="utf-8")
+        self.state.update(delivery_pending=True, result_kind="final")
+        app.save_partial_progress(self.out, self.state, None, {}, {})
+        app.save_partial_progress(self.out, self.state, "t", {"t": "partial"}, {})
+        self.assertEqual(last.read_text(encoding="utf-8"), "report")
+        self.assertEqual(self.state["result_kind"], "final")
+
+    def check_receipt_budget(self, brake):
+        self.mode(hold=True, stale_steer=True)
+        actions = self.host_response()
+        def save(event):
+            if event == "turn_bound":
+                self.state.update(soft_brake_accepted=brake, queue_turns=0 if brake else inbox.MAX_QUEUE_TURNS)
+        self.assertEqual(self.run_backend(deferred_actions=actions, save=save), 0)
+        self.assertEqual(len(self.calls("turn/start")), 1)
+        self.assertEqual(len(HostActions(self.out, self.events.append).deferred()), 1)
+
+    def test_soft_brake_keeps_deferred_checkpoint(self):
+        self.check_receipt_budget(True)
+
+    def test_exhausted_shared_queue_budget_keeps_deferred_checkpoint(self):
+        self.check_receipt_budget(False)
 
     def test_commentary_only_cannot_leak_into_delivery_or_recovery(self):
         self.mode(commentary_only=True)

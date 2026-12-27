@@ -14,6 +14,8 @@ from common import FirstActivity, Interrupted, ProviderStalled, WorkflowError, a
 from .rpc import Client, RpcError, StartupUnavailable
 from .usage import RoundUsage, counters
 
+QUOTA_REFRESH_SECONDS = 240
+
 SOFT_BRAKE = (
     "Time budget notice: about 15% remains. Stop expanding scope. Prioritize finishing "
     "the current changes and necessary verification, including regression tests. "
@@ -83,6 +85,13 @@ def sample_thread(rpc, thread_id, expected_turn_id, prompt, *, allow_in_progress
     if model:
         params["model"] = model
     return rpc.call("thread/sample", params)
+
+
+def steer_host_output(rpc, thread_id, turn_id, text, images, check):
+    answer = rpc.call("turn/steer", {"threadId": thread_id, "expectedTurnId": turn_id,
+                                     "input": _inputs(text, images)}, timeout=5, check=check)
+    if not isinstance(answer, dict) or answer.get("turnId") != turn_id:
+        raise WorkflowError("Host response steer returned an unexpected Turn ID.")
 
 
 def submit_tool_output(rpc, thread_id, name, output, *, retain=True, images=(), turn_params=None, check=None):
@@ -204,7 +213,30 @@ def run_isolated_review(rpc, cwd, evidence, *, model=None, effort=None, verify_p
     return {"thread_id": thread_id, "turn_id": turn_id, "text": text,
             "isolation_mode": "isolatedDynamicTools" if isolated else "read-only"}
 
+def _keep_report(artifact_dir, state):
+    return state.get("result_kind") == "final" and (artifact_dir / "last-message.md").is_file()
+
+
+def _save_answer(artifact_dir, state, tid, text):
+    # Use the local ordinal, never a server-supplied ID as a filename.
+    deliveries = state.get("delivery_turns", [])
+    if tid in deliveries and _keep_report(artifact_dir, state):
+        if text:
+            path = artifact_dir / f"delivery-{deliveries.index(tid) + 1}.md"
+            path.write_text(text, encoding="utf-8")
+        return
+    path = artifact_dir / "last-message.md"
+    if text:
+        path.write_text(text, encoding="utf-8")
+        state["result_kind"] = "final"
+    else:
+        path.unlink(missing_ok=True)
+        state["result_kind"] = "none"
+
+
 def save_partial_progress(artifact_dir, state, tid, latest_msg, partial_chunks):
+    if state.get("delivery_pending") and _keep_report(artifact_dir, state):
+        return
     path = artifact_dir / "last-message.md"
     partial = latest_msg.get(tid) or "".join(partial_chunks.get(tid, [])) if tid else ""
     if isinstance(partial, str) and partial.strip():
@@ -377,6 +409,15 @@ def run(ws, state, save_fn, launcher, requested, artifact_dir, inbox_target, pro
             set_quota(routing.update_quota(event["params"], ws.state_dir, launcher, route,
                                            resuming_account_thread=resuming))
 
+    def refresh_meter():
+        # This optional read pumps notifications too, including turn/completed.
+        if not state.get("quota_applies") or rpc.stop.is_set() or rpc.deadline - time.monotonic() <= 2:
+            return
+        value = routing.refresh_quota(rpc, ws.state_dir, launcher, route,
+                                      resuming_account_thread=resuming, timeout=2)
+        if value:
+            set_quota(value)
+
     with contextlib.ExitStack() as finalize, Client(ws.root_path, launcher, artifact_dir, requested=requested, timeout=timeout,
                 cancel=cancel, on_pid=on_pid, extra_env=extra_env, trace=trace,
                 opt_out_notification_methods=["turn/diff/updated"] if trace != "full" else None,
@@ -407,6 +448,7 @@ def run(ws, state, save_fn, launcher, requested, artifact_dir, inbox_target, pro
             if not quota or quota.get("level") == "unknown":
                 quota = routing.refresh_quota(rpc, ws.state_dir, launcher, route, resuming_account_thread=resuming)
             set_quota(quota)
+        next_quota = time.monotonic() + QUOTA_REFRESH_SECONDS
         catalog = routing.cached_catalog(ws.state_dir, launcher=launcher) or {}
         completed, messages, latest_msg, partial_chunks = {}, {}, {}, {}
 
@@ -416,6 +458,7 @@ def run(ws, state, save_fn, launcher, requested, artifact_dir, inbox_target, pro
             state["effort_confirmation"] = "accepted_not_reported"
             usage.bind_turn(tid)
             if deferred_actions and delivering:
+                state.setdefault("delivery_turns", []).append(tid)
                 deferred_actions.bind_delivery(tid)
             save_fn("turn_bound")
 
@@ -507,11 +550,11 @@ def run(ws, state, save_fn, launcher, requested, artifact_dir, inbox_target, pro
                 params["model"] = requested["model"]
             if requested.get("reasoning_effort"):
                 params["effort"] = requested["reasoning_effort"]
-            state.update(turn_pending=True, active_turn_id=None)
+            state.update(turn_pending=True, active_turn_id=None, delivery_pending=delivering)
             save_fn("turn_submitting")
 
             def tick():
-                nonlocal interrupted, seen, last_heartbeat
+                nonlocal interrupted, seen, last_heartbeat, next_quota
                 first.check()
                 tid = state["active_turn_id"]
                 if not tid or tid in completed or interrupted:
@@ -519,6 +562,11 @@ def run(ws, state, save_fn, launcher, requested, artifact_dir, inbox_target, pro
                 current = time.monotonic()
                 if current - last_heartbeat >= 15:
                     last_heartbeat = current
+                    if current >= next_quota:
+                        next_quota = current + QUOTA_REFRESH_SECONDS
+                        refresh_meter()
+                        if tid in completed:
+                            return
                     save_fn("heartbeat")
                 if grace_cap and not state["soft_brake_attempted"] and current - start >= timeout * .85:
                     _brake(rpc, state, tid, first.check, save_fn)
@@ -547,6 +595,8 @@ def run(ws, state, save_fn, launcher, requested, artifact_dir, inbox_target, pro
                     if ack:
                         accepted.append(ack)
                         state["evidence_refs"].extend(message.get("evidence_refs", ()))
+                if deferred_actions and tid not in completed and not interrupted:
+                    deferred_actions.steer(rpc, thread_id, tid, check=first.check)
 
             next_poll = 0.0
 
@@ -617,40 +667,40 @@ def run(ws, state, save_fn, launcher, requested, artifact_dir, inbox_target, pro
             for message in accepted:
                 inbox.ack(inbox_target, message, {"completed": "turn_completed",
                           "interrupted": "turn_interrupted"}.get(status, "turn_failed"), turn_id=tid)
+            can_supplement = (status == "completed" and not transport_lost and not interrupted
+                              and not rpc.stop.is_set()
+                              and not state["soft_brake_accepted"] and state["queue_turns"] < inbox.MAX_QUEUE_TURNS)
             queued, late = inbox.drain(
                 inbox_target, state, window,
-                allow_queue=(status == "completed" and not transport_lost and not interrupted
-                             and not state["soft_brake_accepted"] and state["queue_turns"] < inbox.MAX_QUEUE_TURNS),
+                allow_queue=can_supplement,
                 reason="Turn ended or supplement budget reached. Submit a new task if needed.",
             )
             interrupted = interrupted or late
             state.update(last_turn_id=tid, last_turn_status=status, turn_pending=False, active_turn_id=None)
             if status == "completed":
                 items = messages.get(tid, []) + (turn.get("items") or [])
-                text = final_text({"items": items})
-                if text:
-                    (artifact_dir / "last-message.md").write_text(text, encoding="utf-8")
-                    state["result_kind"] = "final"
-                else:
-                    (artifact_dir / "last-message.md").unlink(missing_ok=True)
-                    state["result_kind"] = "none"
+                _save_answer(artifact_dir, state, tid, final_text({"items": items}))
             else:
                 save_partial_progress(artifact_dir, state, tid, latest_msg, partial_chunks)
                 on_line({"type": "turn.failed", "error": turn.get("error") or status})
+            state["delivery_pending"] = False
+            if not transport_lost:
+                refresh_meter()
+                next_quota = time.monotonic() + QUOTA_REFRESH_SECONDS
             save_fn("turn_terminal")
             if status == "interrupted" or interrupted:
                 raise Interrupted("App Server Turn interrupted. Continue the same Session.")
             if status != "completed":
                 return 1
-            delivering = (not queued and not transport_lost and deferred_actions is not None
+            delivering = (can_supplement and not queued and deferred_actions is not None
                           and bool(deferred_actions.deferred()))
-            if delivering:
-                continue
-            if not queued:
+            if not queued and not delivering:
                 on_line({"type": "turn.completed", "usage": usage.data})
                 return 0
             state["queue_turns"] += 1
             save_fn("supplement_turn_reserved")
+            if delivering:
+                continue
             prompt = _default_supplement_prompt(queued, output_schema is not None)
             images = [p for message in queued for p in message.get("images", [])]
 
@@ -689,6 +739,9 @@ def reconcile_run(ws, state, artifact_dir, inbox_target, *, codex_cmd=None, time
         thread = rpc.call("thread/read", {"threadId": thread_id, "includeTurns": False}).get("thread") or {}
         if thread.get("id") != thread_id or (thread.get("status") or {}).get("type") not in ("idle", "notLoaded"):
             raise WorkflowError("Saved App Server Thread is not confirmed idle.")
+        if (thread.get("cwd") != str(ws.root_path)
+                and not runtime.thread_cwd_matches_workspace(ws, thread.get("cwd"))):
+            raise WorkflowError("Recovery found a different Thread workspace.")
         if state.get("model_provider") and thread.get("modelProvider") not in (None, state["model_provider"]):
             raise WorkflowError("Recovery found a different provider.")
         try:
@@ -697,7 +750,8 @@ def reconcile_run(ws, state, artifact_dir, inbox_target, *, codex_cmd=None, time
             turn = None
         if turn is None:
             full = rpc.call("thread/read", {"threadId": thread_id, "includeTurns": True}).get("thread") or {}
-            if full.get("id") != thread_id:
+            if (full.get("id") != thread_id or full.get("cwd") != thread.get("cwd")
+                    or (full.get("status") or {}).get("type") not in ("idle", "notLoaded")):
                 raise WorkflowError("Recovery found a different Thread.")
             turn = next((t for t in full.get("turns", []) if t.get("id") == active), None)
     if not turn or turn.get("status") not in ("completed", "failed", "interrupted"):
@@ -705,10 +759,10 @@ def reconcile_run(ws, state, artifact_dir, inbox_target, *, codex_cmd=None, time
     status = turn["status"]
     if status == "completed":
         text = final_text(turn)
-        if not text:
+        if not text and not (active in state.get("delivery_turns", []) and _keep_report(artifact_dir, state)):
             raise WorkflowError("Completed Turn has no recoverable final answer. Inspect evidence.")
-        (artifact_dir / "last-message.md").write_text(text, encoding="utf-8")
-        state["result_kind"] = "final"
+        _save_answer(artifact_dir, state, active, text)
+    state["delivery_pending"] = False
     inbox.finish_accepted(inbox_target, active, status)
     runtime.record_reconciliation(state, active, status)
     if status != "completed":

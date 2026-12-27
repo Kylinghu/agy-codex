@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import time
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -37,6 +38,48 @@ def _size(value):
     return len(_json(value).encode("utf-8"))
 
 
+def _metrics(row):
+    usage = row.get("usage") or {}
+    total = usage.get("observed_total") or usage
+    children = usage.get("descendant_threads") or {}
+    counts = {"input_m": total.get("input_tokens"), "cached_m": total.get("cached_input_tokens"),
+              "output_m": total.get("output_tokens"), "subagent_input_m": children.get("input_tokens")}
+    tokens = {key: round(n / 1_000_000, 4) for key, n in counts.items() if type(n) is int}
+    if tokens:
+        yield "usage", tokens
+
+    context = (row.get("progress") or {}).get("context") or row.get("context") or {}
+    ratio = context.get("estimated_utilization")
+    if type(ratio) in (int, float):
+        yield "context", {"context_pct": round(100 * ratio, 1)}
+
+    quota = row.get("quota") or {}
+    if row.get("quota_applies", quota.get("quota_applies")) is False:
+        yield "quota", {"quota_applies": False}
+    else:
+        windows = {}
+        for window, prefix in (("primary", "quota"), ("secondary", "secondary")):
+            used = quota.get(window + "_used_percent")
+            if type(used) not in (int, float):
+                continue
+            windows[prefix + "_used_pct"] = used
+            observed = quota.get(window + "_observed_at", quota.get("observed_at"))
+            if type(observed) in (int, float):
+                windows[prefix + "_age_s"] = max(0, int(time.time() - observed))
+        if windows:
+            yield "quota", windows
+
+    keys = ("subagent_effort", "max_subagents")
+    for key in keys:
+        if row.get(key) is not None:
+            yield key, row[key]
+    sources = row.get("provenance") or {}
+    if any(key in sources for key in keys):
+        yield "provenance", {key: sources[key] for key in keys if key in sources}
+    if isinstance(row.get("spawn_efforts"), dict):
+        yield "spawn_efforts", row["spawn_efforts"]
+
+
 def _summary(data):
     """Keep handles first. Logs, evidence and full arguments belong in structuredContent."""
     row = data.get("selected") or data
@@ -44,9 +87,13 @@ def _summary(data):
     if "runs" in data:
         summary["run_count"] = len(data["runs"])
     for key in ("run_id", "request_id", "status", "activity", "revision", "thread_id", "id",
-                "turn_id", "sourceTurnId", "responseId", "action", "delivery", "pending_actions", "objective_id"):
+                "turn_id", "last_turn_id", "sourceTurnId", "responseId", "action", "delivery", "turn_pending",
+                "pending_actions", "async_host_actions", "objective_id"):
         if key in row and _size(row[key]) <= 1024 and _size({**summary, key: row[key]}) <= MAX_TEXT_BYTES:
             summary[key] = row[key]
+    for key, value in _metrics(row):
+        if _size({**summary, key: value}) <= MAX_TEXT_BYTES:
+            summary[key] = value
     requests = []
     for req in row.get("requests", []):
         if req.get("status") == "pending":
@@ -112,7 +159,7 @@ BOOL = {"type": "boolean"}
 POSITIVE = {"type": "integer", "minimum": 1}
 PATHS = {"type": "array", "items": ID}
 RUN = {"run_id": ID}
-CONTROL = {"action": _choice(("steer", "queue", "interrupt", "kill", "compact")), "text": STRING, "images": PATHS}
+CONTROL = {"action": _choice(("steer", "queue", "interrupt", "kill", "compact", "reconcile")), "text": STRING, "images": PATHS}
 SUBMIT = {
     "cwd": ID, "prompt": STRING, "resume": ID, "handoff_from": ID, "fork_from": ID,
     "blind_review": BOOL, "review_of": ID, "review_diff": STRING,
@@ -120,7 +167,9 @@ SUBMIT = {
     "sandbox": _choice(config.SANDBOX_MODES), "network": _choice(config.NETWORK_MODES),
     "enable_host_actions": BOOL,
     "trace": _choice(config.TRACE_MODES), "model": ID, "effort": ID, "provider": ID, "tier": ID,
-    "timeout": POSITIVE, "objective_id": ID, "max_subagents": POSITIVE, "subagent_effort": ID,
+    "timeout": {**POSITIVE, "description": "Seconds. Explicit timeout > effort > profile. Omit unless required "
+                                           "to avoid overriding deep-build or persistent budgets."},
+    "objective_id": ID, "max_subagents": POSITIVE, "subagent_effort": ID,
 }
 RESPOND = {**RUN, "request_id": ID, "status": _choice(("fulfilled", "declined")),
            "result": STRING, "images": PATHS, "evidence": {"type": "object"}}
@@ -130,13 +179,18 @@ ENTRYPOINT = {"ui": {"resourceUri": PANEL_URI},
                   {"type": "global", "title": "AGY Codex"}]}}
 TOOLS = [
     _tool("codex_submit", "Start a background Run. "
+          'For routine heavy builds use effort="high", subagent_effort="medium", max_subagents=3. '
+          "Reserve persistent for complex architecture or hard root causes. "
           "Choose at most one continuation source. "
           "For blind review supply review_of or frozen review_diff text.", SUBMIT),
-    _tool("codex_inspect", "List Runs and inspect the selected Run, including pending Host Actions.",
+    _tool("codex_inspect", "List Runs and inspect the selected Run, including usage, quota, "
+          "spawn efforts and pending Host Actions.",
           RUN, meta=ENTRYPOINT),
-    _tool("codex_control", "Steer, queue, interrupt, kill or compact a Run.", {**RUN, **CONTROL},
+    _tool("codex_control", "Steer, queue, interrupt, kill or compact a Run. "
+          "For an inactive unknown or turn_pending Run use reconcile with run_id only, without replay.", {**RUN, **CONTROL},
           ("run_id", "action")),
-    _tool("codex_respond", "Return a Host Action result after checking authority and side effects.",
+    _tool("codex_respond", "Return a Host Action result after checking authority and side effects. "
+          "Async evidence is sent immediately via turn/steer during an active Turn.",
           RESPOND, ("run_id", "request_id", "status")),
     _tool("codex_consult", "Ask a question about a persisted Thread without adding a Turn.",
           {**RUN, "question": ID, "effort": ID, "allow_in_progress": BOOL},
@@ -199,6 +253,8 @@ def call_tool(data_dir, tool, arguments):
     _validate(tool["inputSchema"], arguments)
     args = dict(arguments)
     name = tool["name"]
+    if name == "codex_control" and args["action"] == "reconcile" and args.keys() - {"run_id", "action"}:
+        raise ValueError("reconcile accepts only run_id and action")
     if name == "panel_action":
         return _panel_action(data_dir, args)
     if name == "codex_submit":

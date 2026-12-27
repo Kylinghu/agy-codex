@@ -35,6 +35,44 @@ class CliTests(OfflineCase):
             self.assertEqual(stderr.getvalue(), "")
         return json.loads(stdout.getvalue())
 
+    def test_data_dir_and_indexed_status_without_cwd(self):
+        root = self.tmp / "shared data"
+        previous = os.environ.get("AGY_CODEX_STATE_DIR")
+        rid = "indexed"
+
+        def save_fixture(args, ws):
+            directory = runtime.run_dir_for(ws, rid)
+            self.assertTrue(directory.is_relative_to(root))
+            state = {"run_id": rid, "status": "completed", "cwd": str(ws.root_path),
+                     "backend": "app-server", "artifact_dir": str(directory), "inbox_dir": str(directory / "inbox")}
+            runtime.save_run(ws, state)
+            return state, True
+
+        with mock.patch.object(user_cli, "_run", side_effect=save_fixture):
+            self.cli("--data-dir", root, "run", "--quiet", "demo")
+        runtime.atomic_json(root / "run-index.json", {rid: {"workspace": str(self.cwd)}})
+        for before, after in ((["--data-dir", str(root)], []), ([], ["--data-dir", str(root)])):
+            with redirect_stdout(io.StringIO()) as output:
+                code = user_cli.main([*before, "status", "--run", rid, *after, "--json"])
+            self.assertEqual(code, 0, output.getvalue())
+            self.assertEqual(Path(json.loads(output.getvalue())["workspace"]), self.cwd)
+        self.cli("status", "--run", rid, "--data-dir", root, "--cwd", self.tmp, expected=2)
+        self.cli("inbox", "status", "--run", rid, "--data-dir", root)
+        self.assertEqual(os.environ.get("AGY_CODEX_STATE_DIR"), previous)
+
+    def test_data_dir_for_wait_and_doctor(self):
+        root = self.tmp / "state override"
+
+        def observe(*args, **kwargs):
+            self.assertEqual(user_cli.plugin_state_root(), root)
+            return {"event": "done", "static_checks_passed": True}
+
+        with mock.patch("bridge.manager.wait", side_effect=observe) as wait:
+            self.cli("wait", "r", "--data-dir", root)
+            self.assertIsNone(wait.call_args.args[3])
+        with mock.patch("doctor.doctor", side_effect=observe):
+            self.cli("doctor", "--data-dir", root)
+
     def test_resume_only_inherits_effective_values_and_multimodal_evidence(self):
         img = self.cwd / "截图.png"
         img.write_bytes(b"test-image")
@@ -53,7 +91,10 @@ class CliTests(OfflineCase):
         self.assertEqual(again["requested_effort"], "persistent")
         self.assertEqual(again["timeout_seconds"], 7200)
         self.assertEqual(again["codex_requested"]["model"], "root")
-        self.assertEqual(set(again["provenance"].values()), {"inherited"})
+        sources = again["provenance"].copy()
+        self.assertEqual(sources.pop("subagent_effort"), "native")
+        self.assertEqual(sources.pop("max_subagents"), "native")
+        self.assertEqual(set(sources.values()), {"inherited"})
         self.assertIsNone(again["reported_turn_effort"])
         self.assertEqual(again["effort_confirmation"], "accepted_not_reported")
         third = self.cli("run", "--quiet", "inspect", "--resume", "last", "--image", second,

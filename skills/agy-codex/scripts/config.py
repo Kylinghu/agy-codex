@@ -154,6 +154,8 @@ def resolve_execution(*, codex=None, prior=None, profile=None, tier=None, tier_s
         trace = defaults.get("trace", "normal")
     if trace not in TRACE_MODES:
         raise WorkflowError(f"Unknown trace mode: {trace}")
+    for key, value in (("max_subagents", max_subagents), ("subagent_effort", subagent_effort)):
+        provenance[key] = "explicit" if value is not None else "profile" if defaults.get(key) is not None else "native"
     if max_subagents is None:
         max_subagents = defaults.get("max_subagents")
     elif type(max_subagents) is not int or max_subagents < 1:

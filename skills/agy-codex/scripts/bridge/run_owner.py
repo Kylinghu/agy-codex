@@ -20,7 +20,7 @@ import runtime
 from backends import codex_app_server as native
 from bridge import ipc
 from bridge.actions import HostActions
-from common import WorkflowError, atomic_json, now, read_json
+from common import now, read_json
 
 
 def idle_operation(state, method, params, launcher):
@@ -65,11 +65,13 @@ class Owner:
             state.update(revision=self.revision, event_revisions=self.events.copy(), managed=True,
                          enable_host_actions=bool(self.actions))
             if self.actions:
-                pending = len(self.actions.pending()) if state["status"] == "running" else 0
-                state.update(pending_actions=pending, host_results=self.actions.deferred())
-                if pending:
+                pending = self.actions.pending() if state["status"] == "running" else []
+                blocking = sum(row["delivery"] == "waiting" for row in pending)
+                state.update(pending_actions=len(pending), async_host_actions=len(pending) - blocking,
+                             host_results=self.actions.deferred())
+                if blocking:
                     state["activity"] = "waiting_host_action"
-                elif state["activity"] == "waiting_host_action":
+                elif state.get("activity") == "waiting_host_action":
                     state["activity"] = "wrapping_up" if state.get("soft_brake_attempted") else "worker"
             if self.cancel.is_set() and state["status"] != "running":
                 state.update(status="interrupted", activity="idle", failure_reason="killed",
@@ -82,9 +84,16 @@ class Owner:
     def action_changed(self, event):
         with self.lock:
             state = runtime.load_run(self.ws, self.rid)
-            self.write_state(self.ws, state, event)
-            progress = self.directory / "progress.json"
-            evidence.write_checkpoint(self.directory, state, read_json(progress) if progress.exists() else {})
+
+            def prepare():
+                path = self.directory / "progress.json"
+                if state["status"] == "running":
+                    evidence.write_checkpoint(self.directory, state, read_json(path) if path.exists() else {})
+                else:
+                    summary = self.directory / "summary.json"
+                    runtime._write_summary(state, read_json(summary) if summary.exists() else {},
+                                           runtime.terminal_progress(state))
+            self.write_state(self.ws, state, event, before_publish=prepare)
         self.signal()
 
     def bind(self, client):
@@ -153,7 +162,7 @@ class Owner:
             keys += ("sandbox",)
         runtime.execute_run(
             self.ws, prompt, run_id=self.rid, codex=codex, codex_cmd=launcher, backend_override="app-server",
-            objective=args.get("objective_id"), progress="quiet", cancel=self.cancel,
+            objective=args.get("objective_id"), progress="quiet", cancel=self.cancel, auto_reconcile=True,
             on_client=self.bind, state_writer=self.write_state, on_state_sync=lambda *_: self.signal(),
             on_request=self.actions.on_request if self.actions else None,
             dynamic_tools=self.actions.tools() if self.actions else (), deferred_actions=self.actions,
@@ -171,9 +180,8 @@ class Owner:
         state.update(status="unknown" if state.get("turn_pending") else "failed", activity="idle",
                      pending_actions=0, ended_at=now())
         state.update(runtime.classify_failure(state, exc=exc))
-        self.write_state(self.ws, state, "run_" + state["status"])
-        atomic_json(self.directory / "summary.json", state)
-        evidence.write_checkpoint(self.directory, state, {})
+        self.write_state(self.ws, state, "run_" + state["status"],
+                         before_publish=lambda: runtime._write_summary(state, {}, runtime.terminal_progress(state)))
         self.signal()
 
 

@@ -155,8 +155,9 @@ class ExecTests(OfflineCase):
         self.assertEqual(second["network"], "inherit")
         self.assertEqual(second["delivery_files"], [])
         self.assertFalse((self.ws.root_path / "value.py").exists())
-        self.assertEqual(second["provenance"], dict.fromkeys(
-            ("model", "effort", "sandbox", "network", "timeout"), "inherited"))
+        self.assertEqual(second["provenance"], dict(
+            dict.fromkeys(("model", "effort", "sandbox", "network", "timeout"), "inherited"),
+            max_subagents="native", subagent_effort="native"))
         original, resumed = map(json.loads, self.ledger.read_text(encoding="utf-8").splitlines())
         self.assertEqual(resumed["requested_session"], original["returned_session"])
         self.assertEqual(resumed["argv"][2:6], ["-s", "read-only", "exec", "resume"])
@@ -232,11 +233,11 @@ class ExecTests(OfflineCase):
         seen = []
         save = runtime.save_run
 
-        def fail_once(ws, state, event=None):
+        def fail_once(ws, state, event=None, **kwargs):
             if event == "process_started":
                 seen.append(state["child_pid"])
                 raise OSError("Injected PID publication failure")
-            save(ws, state, event)
+            save(ws, state, event, **kwargs)
 
         with mock.patch.object(runtime, "save_run", side_effect=fail_once):
             state, summary = self.execute()

@@ -7,6 +7,7 @@ import threading
 import time
 
 from common import WorkflowError, atomic_json, now
+from config import EFFORT_TIMEOUTS
 from routing import _rates, quota_status, resolve_context_window
 
 TAIL_BYTES = 4096
@@ -14,24 +15,72 @@ PERSIST_SECONDS = 2
 CLI_THROTTLE_SECONDS = 3
 
 
+_WORD = re.compile(r'''"([^"]+)"|'([^']+)'|([^\s;"'|&]+)''')
+_SETUP = re.compile(
+    r'''(?:\$(?:env:)?\w+\s*=|\[Console\]::\w+\s*=|(?:cd|set-location|set|chcp)\s+)'''
+    r'''(?:[^;"'&\n]|"[^"]*"|'[^']*')*(?:;|&&?|\n)\s*''', re.I)
+_SHELL = {"pwsh": r"-(?:command|c)", "powershell": r"-(?:command|c)",
+          "cmd": r"/c", "bash": r"-l?c", "sh": r"-l?c"}
+SPAWN_EFFORTS = frozenset(EFFORT_TIMEOUTS) | {"none", "minimal", "unknown"}
+
+
 def _summary(command):
-    """Expose executable/script names only. Never echo shell bodies or argument values."""
+    """Read only command positions. Never search arbitrary argument strings for tools."""
     text = (command or "").strip()[:4096]
-    script = re.search(
-        r"\b(python(?:[\d.]+)?|py|node|bash|pwsh)(?:\.exe)?\s+"
-        r"(?:-[A-Za-z]+\s+)*['\"]?(?:[\w.\\:/-]*[/\\])?([\w.-]+\.(?:py|[cm]?js|sh|ps1))\b",
-        text, re.I)
-    if script:
-        return f"{script[1]} {script[2][:100]}"
-    module = re.search(r"\b(python[\d.]*|py)(?:\.exe)?\s+(?:-B\s+)?-m\s+([\w.]+)", text, re.I)
-    if module:
-        return f"{module[1]} -m {module[2][:80]}"
-    first = re.match(r'''"([^"]+)"|'([^']+)'|(\S+)''', text)
-    if first and "=" not in first[first.lastindex] and "://" not in first[first.lastindex]:
+    for _ in range(4):
+        while setup := _SETUP.match(text):
+            text = text[setup.end():]
+        text = text.removeprefix("&").lstrip()
+        # Some RPC renderers join argv without quoting the PowerShell installation path.
+        text = re.sub(r"^[A-Z]:\\Program Files(?: \(x86\))?\\PowerShell\\[\w.-]+\\(?=pwsh\.exe\s)",
+                      "", text, flags=re.I)
+        first = _WORD.match(text)
+        if not first or "=" in first[first.lastindex] or "://" in first[first.lastindex]:
+            return "[command]"
         program = re.split(r"[/\\]", first[first.lastindex])[-1]
-        if re.fullmatch(r"[\w.+-]+", program):
-            return program[:80]
-    return "[command]"
+        if not re.fullmatch(r"[\w.+-]{1,80}", program):
+            return "[command]"
+        tool = program.lower().removesuffix(".exe").removesuffix(".cmd")
+        args = text[first.end():].lstrip()
+        if tool not in _SHELL:
+            break
+        wrapper = re.match(r"(?:(?:-no\w+|-executionpolicy\s+\w+|/[ds])\s+)*"
+                           + _SHELL[tool] + r"\s+", args, re.I)
+        if not wrapper:
+            break
+        text = args[wrapper.end():].strip()
+        if len(text) > 1 and text[0] in "'\"" and text[-1] == text[0]:
+            text = text[1:-1].strip()
+    if tool == "cargo" and re.match(r"test\b", args):
+        return "cargo test"
+    if tool in ("npm", "npx", "pnpm", "yarn", "bun", "uv"):
+        runner = re.match(r"(?:(?:run|exec)\s+)?(vitest|pytest|jest|playwright|test)\b", args)
+        if runner:
+            return tool + " test" if runner[1] == "test" else runner[1]
+    if re.fullmatch(r"python[\d.]*|py|node|bash|pwsh|powershell", tool):
+        args = re.sub(r"^(?:(?:-[BIuO]+|-3[\d.]*|-File)\s+)*", "", args)
+        module = re.match(r"-m\s+([\w.]{1,80})(?=\s|$)", args)
+        if module:
+            return f"{tool} -m {module[1]}"
+        script = _WORD.match(args)
+        if script and "://" not in script[script.lastindex]:
+            name = re.split(r"[/\\]", script[script.lastindex])[-1]
+            if re.fullmatch(r"[\w.-]{1,96}\.(?:py|[cm]?js|sh|ps1)", name, re.I):
+                return f"{tool} {name}"
+    return tool if tool in ("pytest", "git", "rg", "vitest") else program
+
+
+def _role(prompt):
+    """Accept a role label at the start only, never free-form task text."""
+    if not isinstance(prompt, str):
+        return None
+    match = re.match(
+        r"^\s*(?:你是|你负责|角色\s*[:：]|role\s*:|you are(?: the)?)?\s*[\[【*]*"
+        r"([A-Za-z]{2,18}|[\u4e00-\u9fff]{2,8})(?=[\]】*·:：，,。]|$|\s*(?:[·:：—-]|负责|子?代理|agent\b|worker\b))",
+        prompt[:128], re.I)
+    if match and not re.search(r"secret|password|token|key|密钥|密码", match[1], re.I):
+        return match[1]
+    return None
 
 
 def _tail(text):
@@ -68,11 +117,14 @@ class Activity:
         self._rates = None
         self._files = {}
         self._agents = {}
+        self._spawns = {}
         self._peak = 0
         self._open = {}
         self._closed = set()
         self._counts = Counter()
         self._failures = Counter()
+        self._failed_at = {}
+        self._since_failure = Counter()
         self._recent = {}
         self._last_failure = None
 
@@ -103,9 +155,17 @@ class Activity:
         for tid in dict.fromkeys([*receivers, *states]):
             status = (states.get(tid) or {}).get("status")
             if spawn:
+                effort = item.get("reasoningEffort")
+                if tid and tid != self.primary_thread_id:
+                    if failed:
+                        self._spawns.pop(tid, None)
+                    elif isinstance(effort, str) and effort in SPAWN_EFFORTS:
+                        self._spawns[tid] = effort
+                    else:
+                        self._spawns.setdefault(tid, "unknown")
                 self._agent(tid, "failed" if failed else status, parent_thread_id=sender,
                             spawn_item_id=item.get("id"), model=item.get("model"),
-                            effort=item.get("reasoningEffort"))
+                            effort=self._spawns.get(tid), role=_role(item.get("prompt")))
             elif status or tid in self._agents:
                 self._agent(tid, status)
 
@@ -138,7 +198,11 @@ class Activity:
             if output:
                 report["output_tail"] = _tail(output).decode("utf-8", "ignore")
             self._failures[tid] += 1
+            self._failed_at[tid] = self._event_ms / 1000 if self._event_ms is not None else time.time()
+            self._since_failure[tid] = 0
             self._last_failure = report
+        elif tid in self._failed_at and (code == 0 or item.get("status") == "completed"):
+            self._since_failure[tid] += 1
 
     def _report(self, cmd, tick, code=None, duration=None):
         if duration is None:
@@ -160,8 +224,7 @@ class Activity:
         with self._lock:
             if self._ended is not None:
                 return
-            if event.get("emittedAtMs") is not None:
-                self._event_ms = event["emittedAtMs"]
+            self._event_ms = event.get("emittedAtMs")
             tick = time.monotonic()
             method = event.get("method") or event.get("type")
             params = event.get("params") or event
@@ -255,6 +318,8 @@ class Activity:
         def stats(tid):
             return {"commands_total": self._counts[tid], "commands_running": counts[tid],
                     "commands_failed": self._failures[tid],
+                    "last_failure_at": self._failed_at.get(tid),
+                    "successes_since_failure": self._since_failure[tid],
                     "last_command": self._recent[tid].copy() if tid in self._recent else None}
 
         agents = [{**a, **stats(a["thread_id"])} for a in self._agents.values()
@@ -267,6 +332,7 @@ class Activity:
             "remaining_seconds": max(0, self.timeout - elapsed) if self.timeout is not None else None,
             "primary_thread": {"thread_id": self.primary_thread_id, **stats(self.primary_thread_id)},
             "agents": agents, "agents_active": statuses["active"], "agents_peak": self._peak,
+            "spawn_efforts": dict(Counter(self._spawns.values())),
             "agents_completed": statuses["completed"], "agents_failed": statuses["failed"],
             "commands_total": len(self._closed) + len(pending), "commands_completed": len(self._closed),
             "commands_failed": self._failures.total(), "commands_running": len(active),
@@ -280,6 +346,10 @@ class Activity:
             if self._ended is None:
                 self._ended = time.monotonic()
                 self._status = status
+                self._facts["stage"] = status
+                for agent in self._agents.values():
+                    if agent["status"] == "active":
+                        agent["status"] = "interrupted" if status == "interrupted" else "unknown"
                 self._publish(self._ended, force=True)
             return self._snapshot(self._ended)
 

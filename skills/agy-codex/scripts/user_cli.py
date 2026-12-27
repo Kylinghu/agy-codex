@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import codecs
 import json
+import os
 from pathlib import Path
 import signal
 import subprocess
@@ -19,6 +20,7 @@ import routing
 import runtime
 from backends import codex_app_server as native
 from common import WorkflowError, atomic_json, read_json
+from platform_windows import plugin_state_root
 from runtime import latest_run, list_runs, load_run, resolve_codex, resolve_workspace
 
 
@@ -307,10 +309,12 @@ def _parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cwd", "--repo", dest="top_cwd")
     parser.add_argument("--codex", dest="top_codex")
+    parser.add_argument("--data-dir", type=Path, help="Plugin state directory")
     commands = parser.add_subparsers(dest="action", required=True)
 
     def command(name, help_text):
         p = commands.add_parser(name, help=help_text)
+        p.add_argument("--data-dir", type=Path, default=argparse.SUPPRESS, help="Plugin state directory")
         p.add_argument("--cwd", "--repo")
         p.add_argument("--worktree", help="Target a host-prepared Git worktree root")
         p.add_argument("--codex", help="Explicit Codex launcher path")
@@ -350,7 +354,7 @@ def _parser():
     status.add_argument("--reconcile", action="store_true")
     wait = commands.add_parser("wait", help="Observe a Run until a Host Action or terminal outcome")
     wait.add_argument("run_id")
-    wait.add_argument("--data-dir", type=Path, help="Same plugin data directory as the MCP server")
+    wait.add_argument("--data-dir", type=Path, default=argparse.SUPPRESS, help="Same plugin data directory as the MCP server")
     wait.add_argument("--cwd")
     wait.add_argument("--after", type=int, default=0)
     wait.add_argument("--notify-on", default="escalation,done")
@@ -412,6 +416,17 @@ def _dispatch(args):
                         check_windows_sandbox=True, sandbox=args.sandbox, profile=args.profile,
                         sandbox_mode=args.sandbox_mode, network=args.network, clean_temp=args.clean_temp)
         return report, report["static_checks_passed"]
+    if args.action == "status" and args.run and not (args.cwd or args.top_cwd or args.worktree):
+        index = plugin_state_root() / "run-index.json"
+        if index.is_file():
+            entries = read_json(index)
+            if not isinstance(entries, dict):
+                raise WorkflowError("Invalid Run index.")
+            if args.run in entries:
+                entry = entries[args.run]
+                if not isinstance(entry, dict) or not isinstance(entry.get("workspace"), str) or not entry["workspace"]:
+                    raise WorkflowError("Invalid Run workspace locator.")
+                cwd = entry["workspace"]
     ws = resolve_workspace(cwd, worktree=args.worktree)
     if args.action == "run":
         return _run(args, ws)
@@ -449,15 +464,24 @@ def main(argv=None):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(errors="backslashreplace")
     args = _parser().parse_args(argv)
-    if args.action == "wait":
-        return _wait(args)
+    previous = os.environ.get("AGY_CODEX_STATE_DIR")
     try:
+        if args.data_dir:
+            os.environ["AGY_CODEX_STATE_DIR"] = str(args.data_dir.expanduser().resolve())
+        if args.action == "wait":
+            return _wait(args)
         data, ok = _dispatch(args)
     except (WorkflowError, OSError, ValueError, subprocess.SubprocessError) as exc:
         if not (args.json or args.json_full):
             print(str(exc), file=sys.stderr)
             return 2
         data, ok = {"status": "ERROR", "error": str(exc)}, False
+    finally:
+        if args.data_dir:
+            if previous is None:
+                os.environ.pop("AGY_CODEX_STATE_DIR", None)
+            else:
+                os.environ["AGY_CODEX_STATE_DIR"] = previous
     if args.json_full:
         print(_json(data))
     elif args.json:

@@ -269,6 +269,18 @@ def build_handoff_context(ws, handoff_spec):
     for key in ("last_failed_command", "unresolved_commands", "verified_checks", "host_results"):
         if checkpoint.get(key):
             lines.append(f"- {key}: " + json.dumps(checkpoint[key], ensure_ascii=False)[:8192])
+    journal = art / "host-actions.json"
+    if journal.is_file():
+        # Late replies live in the journal, not the already sealed checkpoint.
+        archived = []
+        for row in reversed(read_json(journal).get("requests", [])):
+            if (row.get("status") == "fulfilled" and row.get("delivery") == "archived"
+                    and not row.get("delivery_turn_id") and not row.get("consumed_at")):
+                archived.append({key: row[key] for key in ("request_id", "name", "thread_id", "turn_id",
+                                 "updated_at", "result", "evidence", "images") if key in row})
+        if archived:
+            lines.append("- Late Host Action evidence (read-only archive, verify before use, no new authorization):")
+            lines.append(json.dumps(archived, ensure_ascii=False)[:8192])
     if checkpoint:
         lines.append(f"- Checkpoint: {art / 'checkpoint.json'}")
     if (art / "last-message.md").is_file():
@@ -308,6 +320,9 @@ def inbox_for(ws, state, save=None):
 
 def _write_summary(state, summary, progress):
     directory = Path(state["artifact_dir"])
+    # An explicit kill can race the backend's final snapshot.
+    if progress.get("result_status") != state["status"]:
+        progress = terminal_progress(state)
     if state["status"] == "completed":
         for key in ("failure_reason", "next_action", "backend_error", "error", "runtime_error", "terminal_error"):
             summary.pop(key, None)
@@ -333,12 +348,13 @@ def record_reconciliation(state, active, status):
             state.pop(key, None)
 
 
-def reconcile_run(ws, run_id, *, codex_cmd=None, timeout=30, cancel=None, on_state_sync=None):
-    """Read-only reconciliation of a submitted turn. This never starts a new turn."""
+def _resolve_turn(ws, state, codex_cmd, timeout, cancel):
+    """Verify identity and consult native history without publishing an intermediate cursor."""
     from backends import codex_app_server
-    from backends.usage import observed
-
-    state = load_run(ws, run_id)
+    directory = run_dir_for(ws, state["run_id"])
+    if (directory != Path(state["artifact_dir"]) or state.get("workspace_key") != ws.workspace_key
+            or Path(state["cwd"]) != ws.root_path or Path(state["inbox_dir"]) != directory / "inbox"):
+        raise WorkflowError("Recovery requires the original Run workspace.")
     if state.get("host") and state["host"] != socket.gethostname():
         raise WorkflowError("Recovery requires the original host to verify the worker process.")
     if state.get("codex_home") and state["codex_home"] != current_codex_home():
@@ -346,9 +362,6 @@ def reconcile_run(ws, run_id, *, codex_cmd=None, timeout=30, cancel=None, on_sta
     if ((state.get("status") == "running" and pid_alive(state.get("owner_pid")))
             or pid_alive(state.get("child_pid"), process_group=os.name != "nt")):
         raise WorkflowError("The saved worker/process group is still alive. No replacement was started.")
-    if not state.get("turn_pending") and state.get("status") not in ("running", "unknown"):
-        return state
-    directory = Path(state["artifact_dir"])
     target = inbox_for(ws, state, save=lambda *_: None)
     if state.get("turn_pending"):
         codex_app_server.reconcile_run(ws, state, directory, target, codex_cmd=codex_cmd,
@@ -362,28 +375,75 @@ def reconcile_run(ws, run_id, *, codex_cmd=None, timeout=30, cancel=None, on_sta
         raise WorkflowError("No terminal turn evidence is available.")
     if state.get("inbox_window"):
         inbox.recover_window(target, state)
-    state.update(activity="idle", pending_actions=0, ended_at=state.get("ended_at") or now(),
-                 usage=observed(directory) or state.get("usage") or {}, child_pid=None)
+
+
+def terminal_progress(state):
+    """Seal a crashed owner's last projection without discarding open commands."""
+    directory = Path(state["artifact_dir"])
     progress_path = directory / "progress.json"
-    progress = read_json(progress_path) if progress_path.exists() else {}
-    if progress.get("running") or progress.get("commands_running"):
-        progress.update(unresolved_commands=progress.get("active_commands", []), active_commands=[],
-                        commands_running=0, running=False)
-        for item in [progress.get("primary_thread", {}), *progress.get("agents", [])]:
-            item["commands_running"] = 0
-    progress.update(running=False, commands_running=0, result_status=state["status"], updated_at=now())
-    state["swarm"] = _swarm(progress)
-    state["unresolved_commands"] = progress.get("unresolved_commands", [])
+    progress = read_json(progress_path) if progress_path.exists() else dict(state.get("swarm") or {})
+    status = state["status"]
+    unresolved = list(progress.get("unresolved_commands") or state.get("unresolved_commands") or [])
+    unresolved.extend(cmd for cmd in progress.get("active_commands", []) if cmd not in unresolved)
+    progress.setdefault("primary_thread", {})["commands_running"] = 0
+    for agent in progress.get("agents", []):
+        agent["commands_running"] = 0
+        if agent.get("status") in ("active", "running", "pendingInit", "inProgress"):
+            agent["status"] = "interrupted" if status == "interrupted" else "unknown"
+    progress.update(running=False, commands_running=0, active_commands=[], unresolved_commands=unresolved,
+                    agents_active=0, stage=status, result_status=status, updated_at=now())
+    state.update(activity="idle", pending_actions=0, async_host_actions=0, swarm=_swarm(progress),
+                 spawn_efforts=progress.get("spawn_efforts", state.get("spawn_efforts", {})),
+                 unresolved_commands=unresolved)
     atomic_json(progress_path, progress)
+    return progress
+
+
+def publish_terminal(ws, state, event):
+    directory = Path(state["artifact_dir"])
+    progress = terminal_progress(state)
     summary_path = directory / "summary.json"
     summary = read_json(summary_path) if summary_path.exists() else {}
     if state["status"] == "completed":
         summary.update(exit_code=0, invalid_lines=0)
-    _write_summary(state, summary, progress)
-    save_run(ws, state, "run_reconciled")
+    save_run(ws, state, event, before_publish=lambda: _write_summary(state, summary, progress))
+
+
+def reconcile_run(ws, run_id, *, codex_cmd=None, timeout=30, cancel=None, on_state_sync=None):
+    """Read-only reconciliation of a submitted turn. This never starts a new turn."""
+    from backends.usage import observed
+    directory = run_dir_for(ws, run_id)
+    if not (directory / "run.json").is_file():
+        raise WorkflowError("Missing original Run record.")
+    with worktree_lock(directory / "evidence.lock", wait_seconds=5):
+        state = load_run(ws, run_id)
+        if state.get("run_id") != run_id:
+            raise WorkflowError("Run identity mismatch.")
+        if not state.get("turn_pending") and state.get("status") not in ("running", "unknown"):
+            return state
+        _resolve_turn(ws, state, codex_cmd, timeout, cancel)
+        state.update(ended_at=state.get("ended_at") or now(),
+                     usage=observed(directory) or state.get("usage") or {}, child_pid=None)
+        publish_terminal(ws, state, "run_reconciled")
     if on_state_sync:
         on_state_sync(state, "run_reconciled")
     return state
+
+
+def amend_evidence(ws, state, event, **fields):
+    """Amend a sealed Run under evidence.lock without rebuilding its original projection."""
+    state.update(fields)
+    directory = run_dir_for(ws, state["run_id"])
+
+    def prepare():
+        for name in ("summary.json", "checkpoint.json"):
+            path = directory / name
+            if path.is_file():
+                record = read_json(path)
+                record.update(fields, revision=state["revision"], event_revisions=state["event_revisions"])
+                atomic_json(path, record)
+
+    save_run(ws, state, event, before_publish=prepare)
 
 
 def append_check(ws, run_id, check):
@@ -392,14 +452,7 @@ def append_check(ws, run_id, check):
     with worktree_lock(directory / "evidence.lock", wait_seconds=5):
         state = load_run(ws, run_id)
         _ensure_reconcilable_chain([state])
-        state.setdefault("verified_checks", []).append(check)
-        for name in ("summary.json", "checkpoint.json"):
-            path = directory / name
-            if path.is_file():
-                data = read_json(path)
-                data["verified_checks"] = state["verified_checks"]
-                atomic_json(path, data)
-        save_run(ws, state, "check_recorded")
+        amend_evidence(ws, state, "check_recorded", verified_checks=[*state.get("verified_checks", []), check])
 
 
 def _usage_baselines(prior):
@@ -582,9 +635,7 @@ def execute_run(
         if state_writer:
             state_writer(ws, state, event, before_publish=prepare)
         else:
-            if prepare:
-                prepare()
-            save_run(ws, state, event)
+            save_run(ws, state, event, before_publish=prepare)
         if on_state_sync:
             on_state_sync(state, event)
 
@@ -600,6 +651,7 @@ def execute_run(
                             "timeout_seconds": timeout + state.get("grace_seconds_added", 0)})
             view = projector.snapshot()
             state["swarm"] = _swarm(view)
+            state["spawn_efforts"] = view.get("spawn_efforts", {})
             checkpoint = lambda: evidence.write_checkpoint(directory, state, view)
         publish(event, checkpoint)
 
@@ -636,6 +688,7 @@ def execute_run(
 
     def run_backend(temp_dir):
         if blind_review:
+            from backends.usage import RoundUsage
             if not baseline:
                 raise WorkflowError("Cannot freeze review evidence without a workspace snapshot.")
             subject = load_run(ws, review_of) if review_of else {}
@@ -650,9 +703,16 @@ def execute_run(
 
             with codex_app_server.Client(ws.root_path, launcher, directory, cancel=cancel, on_pid=review_pid,
                                          requested=requested, timeout=timeout, trace="minimal") as rpc:
-                result = codex_app_server.run_isolated_review(
-                    rpc, ws.root_path, packet, model=requested.get("model"), effort=requested.get("reasoning_effort"),
-                    verify_provider=lambda p: routing.verify_provider(ws.state_dir, p))
+                usage = RoundUsage(directory)
+                rpc.notify = usage.feed
+                try:
+                    result = codex_app_server.run_isolated_review(
+                        rpc, ws.root_path, packet, model=requested.get("model"), effort=requested.get("reasoning_effort"),
+                        verify_provider=lambda p: routing.verify_provider(ws.state_dir, p))
+                    usage.primary_thread_id = result["thread_id"]
+                finally:
+                    usage.flush()
+                    state["usage"] = usage.data
             state.update(isolation_mode=result["isolation_mode"], last_turn_id=result["turn_id"],
                          last_turn_status="completed", turn_accepted=True)
             on_line({"type": "thread.started", "thread_id": result["thread_id"]})
@@ -667,7 +727,7 @@ def execute_run(
             if subject:
                 append_check(ws, review_of, check)
             (directory / "last-message.md").write_text(result["text"], encoding="utf-8")
-            on_line({"type": "turn.completed"})
+            on_line({"type": "turn.completed", "usage": usage.data})
             return 0
         common = dict(ws=ws, state=state, save_fn=save, launcher=launcher, requested=requested,
                       artifact_dir=directory, prompt=prompt, on_line=on_line, timeout=timeout, cancel=cancel,
@@ -735,6 +795,16 @@ def execute_run(
                                if isinstance(exc, (Interrupted, KeyboardInterrupt)) else "failed")
             state.update(classify_failure(state, data.get("terminal_error"), exc))
 
+        if (auto_reconcile and state.get("failure_reason") == "timeout" and state["turn_pending"]
+                and state["active_turn_id"] and not cancel.is_set()):
+            # Keep the lease and the last running cursor until native evidence is checked.
+            try:
+                _resolve_turn(ws, state, launcher, 25, cancel)
+                state["auto_reconciled"] = True
+                if state["status"] == "completed":
+                    data.update(exit_code=0, invalid_lines=0)
+            except (WorkflowError, OSError, ValueError, subprocess.SubprocessError) as exc:
+                state["auto_reconcile_error"] = str(exc)
         files(capture())
         state["usage"] = data.get("usage") or state["usage"]
         state.update(ended_at=now(), elapsed_seconds=round(time.monotonic() - started, 2))
@@ -742,6 +812,7 @@ def execute_run(
                         "context": state.get("context"), "quota": state.get("quota")})
         view = projector.finish(state["status"])
         state.update(activity="idle", pending_actions=0, swarm=_swarm(view),
+                     spawn_efforts=view.get("spawn_efforts", {}),
                      last_failed_command=view["last_failed_command"],
                      unresolved_commands=view["unresolved_commands"])
 
@@ -749,18 +820,6 @@ def execute_run(
     # writer. Publish it only after checkpoint, summary and lease release.
     terminal_event = "run_" + state["status"]
     publish(terminal_event, lambda: _write_summary(state, data, view))
-    if (auto_reconcile and state.get("failure_reason") == "timeout" and state["turn_pending"]
-            and state["active_turn_id"] and not cancel.is_set()):
-        try:
-            state = reconcile_run(ws, run_id, codex_cmd=launcher, timeout=25, on_state_sync=on_state_sync)
-            state["auto_reconciled"] = True
-            data = read_json(directory / "summary.json")
-            data["auto_reconciled"] = True
-            atomic_json(directory / "summary.json", data)
-            save("auto_reconcile_done")
-        except (WorkflowError, OSError, ValueError) as exc:
-            state["auto_reconcile_error"] = str(exc)
-            save("auto_reconcile_failed")
     return state, data
 
 

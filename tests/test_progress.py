@@ -13,6 +13,56 @@ import progress
 
 
 class ProgressTests(unittest.TestCase):
+    def test_windows_wrappers_expose_tool_only(self):
+        cases = {
+            r'''"C:\Program Files\PowerShell\7\pwsh.exe" -NoProfile -Command "& 'C:\private\py.exe' -m pytest -k SECRET"''': "py -m pytest",
+            'powershell.exe -Command "Set-Location C:\\private; cargo test --token SECRET"': "cargo test",
+            'cmd.exe /d /s /c "cd private && npx vitest run SECRET"': "vitest",
+            'cmd /c "git -C private status"': "git",
+            'pwsh -c "[Console]::OutputEncoding=[Text.Encoding]::UTF8; rg SECRET"': "rg",
+            'pwsh.exe -Command "Get-Process python,python3 | Select-Object Id"': "Get-Process",
+            'pwsh -Command "node private/vitest.mjs SECRET"': "node vitest.mjs",
+            'powershell -Command "py private/script.py SECRET"': "py script.py",
+            'pwsh -Command "echo py SECRET.py"': "echo",
+            'cmd /c "python -c SECRET.py"': "python",
+            r'C:\Program Files\PowerShell\7\pwsh.exe -Command "pytest SECRET"': "pytest",
+        }
+        for command, expected in cases.items():
+            with self.subTest(command=command):
+                self.assertEqual(progress._summary(command), expected)
+
+    def test_spawn_labels_and_actual_efforts_are_scoped_to_receivers(self):
+        a = progress.Activity(primary_thread_id="root")
+        for i, prompt in enumerate(("UI · 负责 SECRET", "你是 Brain 子代理，SECRET", "Runtime: SECRET",
+                                    "Docs 负责 SECRET", "SECRET=private", "never publish")):
+            item = dict(type="collabAgentToolCall", tool="spawnAgent", id=str(i), prompt=prompt,
+                        receiverThreadIds=[str(i)], reasoningEffort="medium" if i else "high")
+            for method in ("item/started", "item/completed"):
+                a.feed(dict(method=method, params={"item": item}))
+        a.feed(dict(method="item/completed", params={"item": dict(item, id="bad", status="failed",
+                                                                   receiverThreadIds=[])}))
+        state = a.snapshot()
+        self.assertEqual(state["spawn_efforts"], {"medium": 5, "high": 1})
+        self.assertEqual([r.get("role") for r in state["agents"]], ["UI", "Brain", "Runtime", "Docs", None, None, None])
+        self.assertNotIn("SECRET", json.dumps(state))
+        self.assertNotIn("never publish", json.dumps(state))
+
+    def test_terminal_stage_and_thread_local_history(self):
+        for status in ("interrupted", "completed", "failed", "unknown"):
+            a = progress.Activity(primary_thread_id="root")
+            a.feed(dict(kind="stage", stage="waiting_host_action"))
+            for i, (tid, code) in enumerate((("child", 1), ("root", 1), ("child", 0),
+                                              ("root", 0), ("root", 1), ("child", 0))):
+                a.feed(dict(kind="command", command="pytest", completed=True, exit_code=code,
+                            thread_id=tid, emittedAtMs=1700000000000 + i * 1000))
+            a.feed(dict(kind="command", command="git", thread_id="child"))
+            s = a.finish(status)
+            self.assertEqual((s["stage"], s["agents_active"], len(s["unresolved_commands"])), (status, 0, 1))
+            child, = s["agents"]
+            self.assertEqual(child["status"], "interrupted" if status == "interrupted" else "unknown")
+            self.assertEqual((child["last_failure_at"], child["successes_since_failure"]), (1700000000, 2))
+            self.assertEqual(s["primary_thread"]["successes_since_failure"], 0)
+
     def test_stage_output_and_live_heartbeat_use_the_same_projection(self):
         stream = io.StringIO()
         with tempfile.TemporaryDirectory() as root, mock.patch.object(progress.time, "monotonic") as clock:

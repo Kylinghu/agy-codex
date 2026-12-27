@@ -61,7 +61,7 @@ const run = {
   run_id: "RUN-A", status: "running", revision: 1, elapsed_seconds: 24, timeout_seconds: 240,
   workspace: "D:\\工作区", activity: "waiting_host_action", pending_actions: 5,
   requests: names.map((name, i) => ({name, status: "pending", request_id: "r" + i,
-    arguments: {reason: "<script>untrusted</script>"}})),
+    delivery: "waiting", arguments: {reason: "<script>untrusted</script>"}})),
   commands: {active: [{command: "git status", thread_id: "a"}]},
   swarm: {primary_thread: {thread_id: "root"}, agents: [
     {thread_id: "a", status: "active", commands_total: 2, commands_failed: 1},
@@ -123,9 +123,9 @@ notify("host-context-changed", {theme: "light", styles: {variables: {"--font-san
 await flush();
 assert.equal(root["data-theme"], "light");
 assert.equal(root.style["--font-sans"], "Changed");
-assert.equal(get("status").textContent, "Waiting Host Action", get("offline").textContent);
+assert.equal(get("status").textContent, "等待宿主 · 同步阻塞", get("offline").textContent);
 assert.equal(get("budget").value, 10);
-assert.equal(get("total").textContent, "99 tokens");
+assert.equal(get("total").textContent, "累计 99 Token");
 assert.equal(get("checks").firstChild.lastChild.textContent, "stale");
 assert.equal(get("tree").querySelectorAll("code")[0].textContent, "git status");
 assert.equal(get("requests").children.length, 5);
@@ -225,4 +225,61 @@ notify("tool-cancelled", {reason: "cancelled"});
 await flush();
 assert.match(get("feedbackText").textContent, /取消/);
 assert.equal(actions.length, 6);
+
+// Reproduce a long-running six-agent run with a historical PowerShell error.
+const replay = async data => {
+  notify("tool-result", resultFor(snapshot(data)));
+  await flush();
+};
+const live = {...run, activity: "worker", pending_actions: 0, requests: [],
+  spawn_efforts: {high: 6}, subagent_effort: "persistent", max_subagents: 6,
+  commands: {running: 1, failed: 64, active: [{thread_id: "root", command: "py -m pytest"}]},
+  swarm: {primary_thread: {thread_id: "root", commands_failed: 16}, agents_active: 1,
+    agents: ["UI", "Projection", "Brain", "Docs", "Runtime", "Draft"].map((role, i) =>
+      ({role, thread_id: String(i), status: i === 5 ? "active" : "completed", commands_failed: 9,
+        last_command: {command: "cargo test"}}))},
+  recent_failure: {command: "Get-Process", exit_code: 1, output_tail: "old output",
+    last_failure_at: Date.now() / 1000 - 109, successes_since_failure: 18},
+  usage: {observed_total: {input_tokens: 143000000, output_tokens: 828191, cached_input_tokens: 141570000}},
+  quota: {secondary_used_percent: 82, secondary_window_duration_mins: 10080, secondary_observed_at: 1700000000},
+  progress: {context: {estimated_utilization: 0.685}}};
+await replay(live);
+assert.equal(get("status").textContent, "运行中");
+assert(get("alerts").hidden && get("failure").hidden);
+assert(!get("history").hidden && !get("history").open);
+assert.match(get("historyTitle").textContent, /历史命令异常 64 次 · 最近 1分/);
+assert.match(get("historyText").textContent, /18 条命令成功.*\nGet-Process/);
+assert.equal(get("tree").querySelectorAll("b")[1].textContent, "UI");
+assert(get("tree").querySelectorAll("small").every(s => !s.className?.includes("danger")));
+assert.equal(get("total").textContent, "累计 143.83M Token");
+const resources = get("resources").querySelectorAll("span").map(s => s.textContent).join(" ");
+assert.match(resources, /输入缓存占比 99.0%.*上下文 68.5%.*周额度已用 · 观测于 .*82%/);
+const scheduling = get("allocation").querySelectorAll("div").map(s => s.textContent).join(" ");
+assert.match(scheduling, /子代理配置 · persistent.*实际启动 · high × 6/);
+assert.match(get("observedTitle").textContent, /事件观测/);
+assert.match(get("deltaTitle").textContent, /工作区净变化/);
+
+// Edge validation is asynchronous. A timed-out synchronous card keeps its draft.
+const edge = {...run.requests[4], delivery: "async", blocking: false};
+const validation = {...live, requests: [edge], async_host_actions: 1, pending_actions: 1,
+  recent_failure: {command: "node vitest.mjs", exit_code: 1}};
+await replay(validation);
+assert.equal(get("status").textContent, "运行中");
+assert.match(get("asyncNote").textContent, /1 条异步宿主待办，任务仍在推进/);
+assert(get("failure").hidden && !get("history").open);
+const validationCard = get("requests").firstChild;
+assert(!validationCard.open);
+assert.match(validationCard.firstChild.textContent, /异步待办 · 运行验证/);
+validationCard.open = true;
+validationCard.querySelectorAll("textarea")[0].value = "draft";
+await replay({...validation, activity: "waiting_host_action", async_host_actions: 0,
+  requests: [{...edge, delivery: "waiting", blocking: true}]});
+assert.match(get("status").textContent, /同步阻塞/);
+await replay({...validation, requests: [{...edge, blocking: true}]});
+assert.equal(get("requests").firstChild, validationCard);
+assert.equal(validationCard.querySelectorAll("textarea")[0].value, "draft");
+assert.match(validationCard.firstChild.textContent, /异步待办/);
+await replay({...live, status: "interrupted", failure_reason: "timeout"});
+assert(!get("failure").hidden && get("failure").className.includes("danger"));
+assert.equal(get("failureText").textContent, "timeout");
 console.log("ui/initialize OK", globalPane ? "global" : "aux_pane");

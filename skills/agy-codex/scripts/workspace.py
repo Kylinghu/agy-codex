@@ -14,7 +14,7 @@ import subprocess
 
 from common import WorkflowError, atomic_json, now, read_json
 from platform_windows import (
-    _lock_is_free, pid_alive, plugin_state_root, worktree_lock,
+    _lock_is_free, hidden_subprocess_kwargs, pid_alive, plugin_state_root, worktree_lock,
 )
 
 
@@ -22,7 +22,8 @@ def git(repo, *args, allowed=(0,), input_bytes=None):
     env = os.environ.copy()
     env.update(GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0", LC_ALL="C")
     p = subprocess.run(["git", "-c", "core.quotepath=false", "-C", str(repo), *args],
-                       input=input_bytes, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=60)
+                       input=input_bytes, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=60,
+                       **hidden_subprocess_kwargs())
     if p.returncode not in allowed:
         raise WorkflowError(p.stderr.decode("utf-8", "replace").strip() or f"git failed: {args[0]}")
     return p.stdout

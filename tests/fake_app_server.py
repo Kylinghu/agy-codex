@@ -259,6 +259,7 @@ class Server:
         if mode.get("swarm"):
             self.swarm(tid, turn["id"])
         if mode.get("sparse_quota"):
+            self.sparse_sent = True
             self.notify("account/rateLimits/updated", rateLimits={"primary": {"usedPercent": 91}})
             self.notify("account/rateLimits/updated", rateLimits={
                 "primary": None, "planType": None, "secondary": {"usedPercent": 32}})
@@ -341,6 +342,8 @@ class Server:
                               "changes": [] if read_only else ["value.py"], "checks": [], "issue": None}
                     message = {"id": uid(), "type": "agentMessage", "phase": "final_answer",
                                "text": mode.get("final_text", json.dumps(report))}
+                    if p.get("toolOutput") and "receipt_text" in mode:
+                        message["text"] = mode["receipt_text"]
                     if mode.get("commentary_only"):
                         message.update(phase="commentary", text="Still working")
                     elif mode.get("unphased"):
@@ -431,6 +434,9 @@ class Server:
         elif method == "account/rateLimits/read":
             rates = {"limitId": "codex", "planType": "prolite", "secondary": None, "primary": {
                 "usedPercent": mode.get("primary_used", 4), "windowDurationMins": 10080, "resetsAt": 1893456000}}
+            if getattr(self, "sparse_sent", False):
+                rates["primary"]["usedPercent"] = 91
+                rates["secondary"] = {"usedPercent": 32}
             reply(rid, {"ordinaryUsageAllowed": True, "rateLimits": rates, "rateLimitsByLimitId": {"codex": rates}})
         elif method == "account/usage/read":
             reply(rid, {"dailyUsageBuckets": None, "threadUsage": None, "summary": dict.fromkeys((

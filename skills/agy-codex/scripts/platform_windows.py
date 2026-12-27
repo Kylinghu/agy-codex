@@ -38,6 +38,11 @@ def _is_windows():
     return os.name == "nt"
 
 
+def hidden_subprocess_kwargs():
+    """Keep background console tools out of the desktop. Detached owners use ipc.detach."""
+    return {"creationflags": subprocess.CREATE_NO_WINDOW} if _is_windows() else {}
+
+
 def resolve_codex_info(executable=None):
     """Resolve an approved launcher without recursively searching the disk."""
     def excluded(value):
@@ -76,7 +81,7 @@ def resolve_codex_info(executable=None):
                 try:
                     result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
                         "Get-AppxPackage -Name OpenAI.Codex | Select-Object -ExpandProperty InstallLocation"],
-                        capture_output=True, text=True, timeout=5, check=False)
+                        capture_output=True, text=True, timeout=5, check=False, **hidden_subprocess_kwargs())
                     candidates = [Path(line.strip()) / "app" / "resources" / "codex.exe"
                                   for line in result.stdout.splitlines() if line.strip()]
                 except (OSError, subprocess.SubprocessError):
@@ -157,7 +162,7 @@ def stop_process(p):
             job.close()
         elif p.poll() is None:
             subprocess.run(["taskkill", "/PID", str(p.pid), "/T", "/F"],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15, **hidden_subprocess_kwargs())
     else:
         with contextlib.suppress(ProcessLookupError):
             os.killpg(p.pid, signal.SIGTERM)
@@ -183,7 +188,9 @@ def launch_gate(argv):
         return 125
     # Unbuffered os.read above consumes only the gate byte. The real command receives
     # the remaining stdin bytes intact and inherits the already-associated job.
-    return subprocess.call(argv)
+    # A second hidden console does not implicitly inherit the gate's redirected pipes.
+    return subprocess.call(argv, stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr,
+                           **hidden_subprocess_kwargs())
 
 
 class WindowsJob:
@@ -282,7 +289,11 @@ def run_process(cwd, argv, prompt, stdout_path, stderr_path, *,
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     if extra_env:
         env.update(extra_env)
-    opts = {"start_new_session": True} if os.name != "nt" else {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+    opts = hidden_subprocess_kwargs()
+    if os.name == "nt":
+        opts["creationflags"] |= subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        opts["start_new_session"] = True
     q = queue.Queue()
     Path(stdout_path).parent.mkdir(parents=True, exist_ok=True)
     Path(stderr_path).parent.mkdir(parents=True, exist_ok=True)

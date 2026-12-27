@@ -20,6 +20,7 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import evidence
+import doctor
 import runtime
 from bridge import ipc, views
 from bridge.actions import HostActions
@@ -108,6 +109,7 @@ class Manager:
         self.root, self.launcher, self.idle = root, launcher, idle
         self.index = _record(root, "run-index.json")
         self.changed = threading.Condition()
+        self.recovering = set()
         self.last_used = time.monotonic()
         self.clients = 0
         self.waiters = 0
@@ -127,12 +129,41 @@ class Manager:
             raise ValueError("Run workspace changed")
         return ws
 
+    def _recover(self, state, *, reconcile=True, automatic=False):
+        """Serialize this Run only. Native history reads must never hold the global condition."""
+        rid = state["run_id"]
+        self.recovering.add(rid)
+        self.changed.release()
+        try:
+            ws = self._workspace(state)
+            if reconcile:
+                if pid_alive(state.get("owner_pid")):
+                    raise WorkflowError("Run Owner has not exited yet.")
+                state = runtime.reconcile_run(ws, rid, codex_cmd=self.launcher, timeout=25)
+            if state.get("temp_dir") and not state.get("turn_pending") and state.get("cleanup_status") != "cleaned":
+                directory = runtime.run_dir_for(ws, rid)
+                with worktree_lock(directory / "evidence.lock", wait_seconds=5):
+                    state = runtime.load_run(ws, rid)
+                    cleanup = doctor.cleanup_orphan(ws, state)
+                    if cleanup:
+                        runtime.amend_evidence(ws, state, "temp_cleanup", **cleanup)
+        except (WorkflowError, OSError, ValueError, KeyError, subprocess.SubprocessError):
+            if not automatic:
+                raise
+        finally:
+            self.changed.acquire()
+            self.recovering.remove(rid)
+            self.changed.notify_all()
+        self._index(state)
+        return state
+
     def _lost(self, state):
         rid = state["run_id"]
         directory = Path(state["artifact_dir"])
         owner = self.root / "owners" / (rid + ".json")
         killed = owner.with_suffix(".kill").is_file()
-        state.update(status="interrupted" if killed else "unknown", activity="idle", pending_actions=0,
+        state.update(status="interrupted" if killed and not state.get("turn_pending") else "unknown",
+                     activity="idle", pending_actions=0, async_host_actions=0,
                      next_action="reconcile", failure_reason="killed" if killed else "owner_lost",
                      error="Owner stopped by kill" if killed else "Run Owner exited without a confirmed outcome",
                      ended_at=now(), updated_at=now())
@@ -145,17 +176,19 @@ class Manager:
             if directory.is_dir():
                 with contextlib.suppress(WorkflowError, OSError, ValueError, subprocess.SubprocessError):
                     ws = self._workspace(state)
-                    HostActions(directory, lambda _: None).close()
-                    progress = _record(directory, "progress.json")
-                    progress.update(running=False)
-                    runtime.save_run(ws, state, "owner_lost")
-                    evidence.write_checkpoint(directory, state, progress)
-                    return
+                    actions = HostActions(directory, lambda _: None)
+                    actions.close()
+                    state["host_results"] = actions.deferred()
+                    state.setdefault("thread_id", None)
+                    runtime.publish_terminal(ws, state, "owner_lost")
+                    return self._recover(state, reconcile=state["status"] == "unknown", automatic=True)
         state["revision"] += 1
+        return state
 
     def _state(self, rid, cwd=None):
         """Called under changed. Always recheck disk, including on first wait."""
         runtime._valid_run_id(rid)
+        self.changed.wait_for(lambda: rid not in self.recovering)
         entry = self.index.get(rid)
         if cwd:
             ws = runtime.resolve_workspace(cwd)
@@ -191,7 +224,7 @@ class Manager:
                 return state
             state["owner_pid"] = info.get("pid")
         if state["status"] == "running" and not pid_alive(state.get("owner_pid")):
-            self._lost(state)
+            state = self._lost(state)
         self._index(state)
         return state
 
@@ -243,7 +276,7 @@ class Manager:
             recent = sorted(self.index.values(), key=lambda r: r.get("started_ns", 0), reverse=True)
             rows = [r for i, r in enumerate(recent) if i < 20 or r["status"] == "running" or r["run_id"] == run_id]
             for r in rows:
-                if r["status"] == "running":
+                if r["status"] == "running" and r["run_id"] not in self.recovering:
                     self._state(r["run_id"])
             rows = sorted((self.index[r["run_id"]] for r in rows), key=lambda r: r["status"] != "running")
             state = self._state(run_id or rows[0]["run_id"]) if rows else None
@@ -288,11 +321,21 @@ class Manager:
 
     def _route(self, method, params):
         rid = params.pop("run_id")
+        reconcile = method == "control" and params.get("action") == "reconcile"
+        if reconcile and set(params) != {"action"}:
+            raise ValueError("Reconcile accepts only run_id and action")
         with self.changed:
             state = self._state(rid, params.pop("cwd", None))
             if not state.get("managed"):
                 raise ValueError("This Run is observable only")
             live = state["status"] == "running"
+            if reconcile:
+                if live:
+                    raise ValueError("Cannot reconcile an active Run")
+                if state["status"] == "unknown" or state.get("turn_pending"):
+                    state = self._recover(state)
+                return dict(views.overview(state), turn_pending=bool(state.get("turn_pending")),
+                            last_turn_id=state.get("last_turn_id"), next_action=state.get("next_action"))
             if not live and method == "respond":
                 return self._archive(state, params)
         if live:
@@ -317,7 +360,10 @@ class Manager:
                         self.changed.wait(.05)
                     if pid_alive(state["owner_pid"]):
                         raise OSError("Owner cancellation requested, process exit is not yet confirmed")
-                    result = views.overview(self._state(rid))
+                    state = self._state(rid)
+                    if state.get("temp_dir") and state.get("cleanup_status") != "cleaned":
+                        state = self._recover(state, reconcile=False, automatic=True)
+                    result = views.overview(state)
             return result
         if method == "consult" or (method == "control" and params.get("action") == "compact"):
             from bridge.run_owner import idle_operation
@@ -334,12 +380,7 @@ class Manager:
             current = self._state(state["run_id"])
 
             def changed(event):
-                runtime.save_run(ws, current, event)
-                for name in ("summary.json", "checkpoint.json"):
-                    record = _record(directory, name)
-                    if record:
-                        record.update(revision=current["revision"], event_revisions=current["event_revisions"])
-                        atomic_json(directory / name, record)
+                runtime.amend_evidence(ws, current, event)
                 self._index(current)
 
             return HostActions(directory, changed).respond(**params, terminal=True)
@@ -384,7 +425,8 @@ class Manager:
         with self.changed:
             while not self.stopping:
                 for entry in list(self.index.values()):
-                    if entry["status"] == "running" and not pid_alive(entry.get("owner_pid")):
+                    if (entry["status"] == "running" and entry["run_id"] not in self.recovering
+                            and not pid_alive(entry.get("owner_pid"))):
                         try:
                             self._state(entry["run_id"])
                         except (OSError, ValueError, WorkflowError, KeyError):

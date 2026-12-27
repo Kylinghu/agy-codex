@@ -32,7 +32,9 @@ class ExecutionTests(unittest.TestCase):
                 self.assertEqual((run["max_subagents"], run["subagent_effort"]), (count, effort))
                 self.assertEqual((run["timeout_seconds"], run["timeout_source"]), (seconds, "profile"))
                 self.assertEqual(run["provenance"], {"model": "native", "effort": "native", "sandbox": "profile",
-                                                     "network": "native", "timeout": "profile"})
+                                                     "network": "native", "timeout": "profile",
+                                                     "max_subagents": "profile" if count else "native",
+                                                     "subagent_effort": "profile" if effort else "native"})
 
     def test_explicit_effort_and_timeout_precedence(self):
         for effort, seconds in (("low", 900), ("medium", 1200), ("high", 1800), ("xhigh", 2400),
@@ -48,6 +50,8 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual((run["timeout_seconds"], run["timeout_source"]), (75, "explicit"))
         self.assertEqual((run["network"], run["sandbox"], run["trace"]), ("inherit", "read-only", "full"))
         self.assertEqual((run["max_subagents"], run["subagent_effort"]), (1, "low"))
+        self.assertEqual(run["provenance"]["max_subagents"], "explicit")
+        self.assertEqual(run["provenance"]["subagent_effort"], "explicit")
 
     def test_config_and_tier_precedence_by_field(self):
         tier = {"model": "tier-worker", "reasoning_effort": "high"}
@@ -76,7 +80,9 @@ class ExecutionTests(unittest.TestCase):
                          {"reasoning_effort": "persistent", "model": "effective", "model_provider": "local"})
         self.assertEqual((run["sandbox"], run["network"]), ("read-only", "enabled"))
         self.assertEqual((run["timeout_seconds"], run["timeout_source"]), (7200, "effort"))
-        self.assertEqual(set(run["provenance"].values()), {"inherited"})
+        self.assertEqual(run["provenance"], dict(
+            dict.fromkeys(("model", "effort", "sandbox", "network", "timeout"), "inherited"),
+            max_subagents="profile", subagent_effort="profile"))
         prior["reported_turn_effort"] = "max"
         override = config.resolve_execution(prior=prior, codex={"model": "override"}, network="restricted")
         self.assertEqual(override["timeout_seconds"], 3600)
@@ -192,6 +198,18 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(combined["quota_status"]["primary_used_percent"], 92)
         self.probe(include_rates=False, refresh=True)
         self.assertEqual(quota, (self.root / "quota-cache.json").read_bytes())
+
+    def test_meter_failure_preserves_last_good_observation_and_timestamp(self):
+        first = self.refresh()
+        cache = self.root / "quota-cache.json"
+        saved = cache.read_bytes()
+        self.now.return_value += 90
+        for result in (None, {}, {"rateLimits": "malformed"}, TimeoutError("offline")):
+            self.rpc.call.side_effect = [result]
+            self.assertIsNone(self.refresh())
+            self.assertEqual(cache.read_bytes(), saved)
+        self.assertEqual(routing.cached_quota_warning(self.root, launcher=self.launcher)["observed_at"],
+                         first["observed_at"])
 
     def test_expired_quota_requeries_only_rates(self):
         self.probe()

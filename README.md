@@ -1,6 +1,6 @@
 # AGY Codex
 
-**1.0.0** 将 Codex CLI 接入 Antigravity。宿主理解目标、管理授权并核对结果，Codex 在指定工作区实施和验证改动。可以复用同一线程、在运行中补充截图，也可以用独立只读线程复审交付。
+**1.1.0** 将 Codex CLI 接入 Antigravity。宿主理解目标、管理授权并核对结果，Codex 在指定工作区实施和验证改动。可以复用同一线程、在运行中补充截图，也可以用独立只读线程复审交付。
 
 ## 安装与升级
 
@@ -17,13 +17,13 @@ python install.py --project 'D:\projects\example' --json
 
 ## 托管任务
 
-用 `codex_submit` 启动，`codex_inspect` 查看进度和交付，`codex_control` 纠偏或中断，`codex_respond` 回复宿主请求，`codex_consult` 旁路提问。宿主可用 CLI `wait RUN_ID --after REV --data-dir DIR` 等待事件。DIR 取 MCP 实际使用的数据目录，等效于 `AGY_CODEX_STATE_DIR`。超时事件 `timeout` 退出码为 3，任务仍可能运行。详见[宿主交互](skills/agy-codex/references/collaboration.md)、[运行时接口](docs/wave1-runtime.md)和[更新记录](CHANGELOG.md)。
+用 `codex_submit` 启动，`codex_inspect` 查看进度和交付，`codex_control` 纠偏或中断，`codex_respond` 回复宿主请求，`codex_consult` 旁路提问。宿主可用 CLI `wait RUN_ID --after REV --data-dir DIR` 默认无限等待事件，先读返回的 `event`。所有 CLI 子命令均支持 `--data-dir DIR`。DIR 取 MCP 实际使用的数据目录，等效于 `AGY_CODEX_STATE_DIR`。超时事件 `timeout` 退出码为 3，任务仍可能运行。详见[宿主交互](skills/agy-codex/references/collaboration.md)、[运行时接口](docs/wave1-runtime.md)和[更新记录](CHANGELOG.md)。
 
 ## 使用与恢复
 
 - 选择 [agy-codex 主 Agent](agents/agy-codex.md) 或调用 [`/agy-codex`](skills/agy-codex/SKILL.md)。Codex 负责项目写入，宿主核对授权和验收。未经明确授权不改 Git 元数据。
 - 按需启用 `enable_host_actions`。宿主按 request_id 核对副作用，答复 fulfilled 或 declined。环境变量 `AGY_CODEX_IDLE_SECONDS` 默认 600 秒，`AGY_CODEX_ACTION_TIMEOUT` 默认 30 秒。
-- 断线后按[恢复流程](skills/agy-codex/references/recovery.md)核对原运行。只读复审使用 `blind_review: true`，可指定 review_of 或冻结的 review_diff，详见[复审指引](skills/agy-codex/references/review.md)。
+- 断线后按[恢复流程](skills/agy-codex/references/recovery.md)核对原运行。已停止但终态未确认时优先用 `codex_control(run_id="RUN_ID", action="reconcile")` 对账。只读复审使用 `blind_review: true`，可指定 review_of 或冻结的 review_diff，详见[复审指引](skills/agy-codex/references/review.md)。
 - 无 MCP 时可独立执行 CLI。工作区、模型、预算、图像、线程操作、诊断与交付字段见[CLI 手册](skills/agy-codex/references/cli.md)。
 
 ```powershell

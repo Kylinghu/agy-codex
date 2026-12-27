@@ -19,7 +19,8 @@ class EvidenceTests(OfflineCase):
         runtime.save_run(ws, state)
         progress = Path(state["artifact_dir"]) / "progress.json"
         prior = runtime.read_json(progress)
-        prior.update(running=True, commands_running=1, active_commands=[{"item_id": "last"}])
+        prior.update(running=True, commands_running=1, active_commands=[{"item_id": "last"}],
+                     stage="waiting_host_action", agents_active=1, agents=[dict(status="active", commands_running=1)])
         prior["primary_thread"]["commands_running"] = 1
         runtime.atomic_json(progress, prior)
         fixed = runtime.reconcile_run(ws, state["run_id"])
@@ -30,7 +31,28 @@ class EvidenceTests(OfflineCase):
         self.assertEqual(fixed["swarm"]["primary_thread"]["commands_running"], 0)
         self.assertEqual(fixed["unresolved_commands"], [{"item_id": "last"}])
         self.assertFalse(runtime.read_json(progress)["running"])
+        sealed = runtime.read_json(progress)
+        self.assertEqual((sealed["stage"], sealed["agents_active"]), ("completed", 0))
+        self.assertEqual(sealed["agents"], [dict(status="unknown", commands_running=0)])
+        for name in ("run.json", "summary.json", "checkpoint.json"):
+            self.assertEqual(runtime.read_json(progress.parent / name)["revision"], fixed["revision"])
         self.assertEqual(self.calls("thread/resume"), [])
+
+    def test_handoff_includes_only_unconsumed_late_fulfilled_host_evidence(self):
+        ws = runtime.resolve_workspace(self.make_nongit())
+        state, _ = runtime.execute_run(ws, "test", profile="audit", codex_cmd=[sys.executable, str(FAKE_APP)])
+        path = Path(state["artifact_dir"]) / "host-actions.json"
+        late = dict(request_id="late-id", status="fulfilled", delivery="archived", result="verified",
+                    thread_id="child", name="host_capture_ui", evidence={"log": "edge.log"})
+        runtime.atomic_json(path, {"requests": [late, dict(late, status="declined", result="ignored"),
+                           dict(late, delivery="steered", result="sent"), dict(late, consumed_at=1, result="used")]})
+        before = path.read_bytes()
+        _, context = runtime.build_handoff_context(ws, state["run_id"])
+        for value in ("late-id", "verified", "child", "edge.log", "no new authorization"):
+            self.assertIn(value, context)
+        for value in ("ignored", '"sent"', '"used"'):
+            self.assertNotIn(value, context)
+        self.assertEqual(path.read_bytes(), before)
 
     def test_rejected_new_parameters_cannot_lock_or_change_the_prior_thread(self):
         ws = runtime.resolve_workspace(self.make_nongit())

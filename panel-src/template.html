@@ -25,6 +25,7 @@
         <span id="elapsed" class="mono"></span>
       </div>
       <progress id="budget" aria-label="已用时间预算" max="100" value="0"></progress>
+      <div id="asyncNote" class="muted" hidden></div>
     </div>
     <div id="offline" role="alert" hidden></div>
     <button id="overviewRetry" hidden>查看全部任务</button>
@@ -36,13 +37,17 @@
         <div id="pendingCount" class="muted" hidden></div>
         <div id="requests"></div>
         <div id="failure" class="notice danger" hidden>
-          <strong>最近失败</strong>
+          <strong id="failureTitle"></strong>
           <pre id="failureText"></pre>
         </div>
       </section>
       <section>
         <div class="line spread"><h2>线程活动</h2><span id="activity"></span></div>
         <div id="tree"></div>
+        <details id="history" class="muted" hidden>
+          <summary id="historyTitle"></summary>
+          <pre id="historyText"></pre>
+        </details>
         <details id="commands" hidden><summary>命令</summary><pre id="commandText"></pre></details>
         <details id="logs" hidden><summary>日志尾部</summary><pre id="tail"></pre></details>
         <details id="reply" hidden><summary>最近答复</summary><div id="message"></div></details>
@@ -50,6 +55,10 @@
       <section>
         <div class="line spread"><h2>资源用量</h2><span id="total" class="mono"></span></div>
         <div id="resources"></div>
+        <details id="scheduling" class="muted" hidden>
+          <summary>线程用量与调度</summary>
+          <div id="allocation"></div>
+        </details>
       </section>
       <section>
         <div class="line spread"><h2>验收检查</h2><span id="checkCount"></span></div>
@@ -61,7 +70,8 @@
           <button id="context" hidden title="替换下一条消息的附加上下文">附加任务摘要</button>
         </div>
         <details id="deliveries" open><summary id="deliveryTitle">交付文件</summary><div id="delivery"></div></details>
-        <details id="changes"><summary id="deltaTitle">工作区变更</summary><div id="delta"></div></details>
+        <details id="changes"><summary id="deltaTitle">工作区净变化</summary><div id="delta"></div></details>
+        <details id="observations"><summary id="observedTitle">事件观测</summary><div id="observed"></div></details>
       </section>
     </div>
   </main>

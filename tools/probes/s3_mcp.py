@@ -8,6 +8,7 @@ import tempfile
 
 
 def exchange(plugin, data, calls, *, ui=False):
+    version = json.loads((plugin / "plugin.json").read_text(encoding="utf-8"))["version"]
     config = json.loads((plugin / "mcp_config.json").read_text(encoding="utf-8"))
     server = config["mcpServers"]["agy-codex"]
     args = [arg.replace("${PLUGIN_ROOT}", str(plugin)).replace("${PLUGIN_DATA}", str(data))
@@ -17,7 +18,7 @@ def exchange(plugin, data, calls, *, ui=False):
         env.pop(key, None)
     messages = [
         {"id": 1, "method": "initialize", "params": {
-            "clientInfo": {"name": "agy-probe", "version": "1.0.0"},
+            "clientInfo": {"name": "agy-probe", "version": version},
             "protocolVersion": "2025-11-25",
             "capabilities": {"extensions": {"io.modelcontextprotocol/ui": {}}} if ui else {}}},
         {"method": "notifications/initialized"},
@@ -35,6 +36,8 @@ def exchange(plugin, data, calls, *, ui=False):
     for reply in replies:
         if "error" in reply or reply["result"].get("isError"):
             raise RuntimeError(str(reply.get("error") or reply["result"]["structuredContent"].get("error")))
+    if replies[0]["result"]["serverInfo"]["version"] != version:
+        raise RuntimeError("MCP and plugin versions differ")
     return [r["result"] for r in replies]
 
 
@@ -72,8 +75,6 @@ def probe(plugin):
         if not html.strip() or content["text"] != html or content["uri"] != uri:
             raise RuntimeError("Installed panel differs from returned MCP resource")
         version = init["serverInfo"]["version"]
-        if version != "1.0.0" or version != json.loads((plugin / "plugin.json").read_text(encoding="utf-8"))["version"]:
-            raise RuntimeError("MCP and plugin versions differ")
         return {"version": version, "tools": sorted(names), "panel": uri, "bytes": len(html.encode()),
                 "app_only": ["panel_action", "panel_snapshot"], "entrypoints": ["aux_pane", "global"]}
 

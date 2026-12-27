@@ -6,7 +6,7 @@ import sys
 import tempfile
 import time
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 FIRST_ACTIVITY_TIMEOUT = 180
 
 

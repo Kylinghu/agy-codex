@@ -11,6 +11,8 @@ from unittest import mock
 
 from support import FAKE_APP, OfflineCase, SCRIPTS
 from bridge import ipc, manager
+from bridge.run_owner import Owner
+from backends.rpc import Client, RpcError
 from common import read_json
 from platform_windows import pid_alive
 import runtime
@@ -253,7 +255,7 @@ class BridgeTests(OfflineCase):
         self.assertEqual(self.call("respond", run_id=rid, request_id=results[0]["request_id"],
                                    result="changed", status="declined"), results[0])
 
-    def test_async_result_deferred_while_busy_then_observed_as_new_turn(self):
+    def test_async_result_steers_busy_parent_without_supplement_turn(self):
         with mock.patch.dict(os.environ, AGY_CODEX_ACTION_TIMEOUT=".1"):
             self.start(host_calls=[dict(DECISION, threadId="agent-2")], hold_after_host=True,
                        hold_tool_reply=True)
@@ -262,20 +264,17 @@ class BridgeTests(OfflineCase):
         eventually(lambda: any(m.get("result", {}).get("structuredContent", {}).get("status")
                                == "accepted_async" for m in self.calls()))
         request_id = observed["requests"][0]["request_id"]
+        state = runtime.load_run(self.ws, rid)
+        self.assertEqual((state["activity"], state["async_host_actions"]), ("worker", 1))
         self.call("respond", run_id=rid, request_id=request_id, status="fulfilled", result="option a")
         path = runtime.run_dir_for(self.ws, rid) / "checkpoint.json"
-        self.assertEqual(read_json(path)["host_results"][0]["result"], "option a")
-        with ThreadPoolExecutor(1) as pool:
-            waiter = pool.submit(self.observe, rid, after=observed["revision"])
-            self.call("control", run_id=rid, action="steer", text="finish")
-            eventually(lambda: len(self.calls("turn/start")) == 2)
-            self.call("control", run_id=rid, action="steer", text="finish deferred")
-            self.assertEqual(waiter.result()["run_status"], "completed")
-        turns = self.calls("turn/start")
-        self.assertEqual(len(turns), 2)
-        self.assertEqual(turns[1]["params"]["sandboxPolicy"]["type"], "readOnly")
-        self.assertIn("option a", turns[1]["params"]["toolOutput"]["output"])
-        self.assertIn("agent-2", turns[1]["params"]["toolOutput"]["output"])
+        self.assertEqual(self.observe(rid, after=observed["revision"])["run_status"], "completed")
+        self.assertEqual(len(self.calls("turn/start")), 1)
+        steer, = self.calls("turn/steer")
+        self.assertEqual(steer["params"]["expectedTurnId"], state["active_turn_id"])
+        self.assertIn("option a", steer["params"]["input"][0]["text"])
+        self.assertIn("agent-2", steer["params"]["input"][0]["text"])
+        self.assertIn("host_action_delivered", read_json(path)["event_revisions"])
         self.assertFalse(read_json(path)["host_results"])
 
     def test_fork_resume_handoff_blind_review_and_idle_control(self):
@@ -301,6 +300,11 @@ class BridgeTests(OfflineCase):
         review = self.submit(blind_review=True, review_of=rid, review_diff="frozen")
         self.assertEqual(self.observe(review)["run_status"], "completed")
         self.assertEqual(runtime.load_run(self.ws, review)["isolation_mode"], "isolatedDynamicTools")
+        usage = runtime.load_run(self.ws, review)["usage"]
+        self.assertEqual(usage["primary_thread"], dict(input_tokens=12, cached_input_tokens=2, output_tokens=8))
+        self.assertEqual(usage, read_json(runtime.run_dir_for(self.ws, review) / "round-usage.json")["usage"])
+        self.assertEqual(len({read_json(runtime.run_dir_for(self.ws, rid) / name)["revision"]
+                              for name in ("run.json", "summary.json", "checkpoint.json")}), 1)
         check, = runtime.load_run(self.ws, rid)["verified_checks"]
         self.assertEqual(check["validity"], "unknown")
         self.assertIn("review_diff_sha256", check["extra_refs"])
@@ -311,6 +315,100 @@ class BridgeTests(OfflineCase):
         result = self.wait_cli("some-run", "--data-dir", bad)
         self.assertEqual(result.returncode, 3)
         self.assertEqual(json.loads(result.stdout)["event"], "error")
+
+    def test_managed_timeout_reconciles_before_publishing_terminal_cursor(self):
+        self.mode(ambiguous=True, not_loaded=True)
+        owner = Owner(self.state_root, "RUN-timeout", self.ws, False)
+        cursors = []
+        owner.signal = lambda: cursors.append(runtime.load_run(self.ws, owner.rid))
+        original = Client.call
+
+        def timeout(client, method, *args, **kwargs):
+            try:
+                return original(client, method, *args, **kwargs)
+            except RpcError as exc:
+                if method == "turn/start":
+                    raise runtime.Interrupted("Turn timeout") from exc
+                raise
+        with mock.patch.object(Client, "call", timeout):
+            owner.execute(dict(prompt="verify", profile="audit"), [sys.executable, "-B", str(FAKE_APP)])
+        final, = [record for record in cursors if record["status"] != "running"]
+        self.assertTrue(final["auto_reconciled"])
+        self.assertEqual(final["status"], "completed")
+        self.assertNotIn("run_unknown", final["event_revisions"])
+        for name in ("run.json", "summary.json", "checkpoint.json"):
+            self.assertEqual(read_json(owner.directory / name)["revision"], owner.revision)
+        self.assertEqual(len(self.calls("turn/start")), 1)
+
+    def lost_fixture(self, *, killed=False):
+        self.mode(ambiguous=not killed, not_loaded=True)
+        service = manager.Manager(self.state_root, launcher=[sys.executable, "-B", str(FAKE_APP)])
+        state, _ = runtime.execute_run(self.ws, "work", profile="audit", codex_cmd=service.launcher)
+        rid = state["run_id"]
+        scratch = self.state_root / "run-temp" / "012345abcd"
+        scratch.mkdir(parents=True)
+        state.update(status="running", managed=True, owner_pid=state["last_child_pid"],
+                     temp_dir=str(scratch), isolated_temp=True, cleanup_status="pending")
+        runtime.atomic_json(scratch / ".owner.json", dict(run_id=rid, host=state["host"], pid=state["owner_pid"]))
+        runtime.save_run(self.ws, state)
+        with service.changed:
+            service._index(state)
+        if killed:
+            (self.state_root / "owners").mkdir(exist_ok=True)
+            (self.state_root / "owners" / (rid + ".kill")).touch()
+        return service, rid, scratch
+
+    def test_lost_owner_reconciles_once_outside_lock_and_cleans_confirmed_temp(self):
+        service, rid, scratch = self.lost_fixture()
+        original = runtime.reconcile_run
+
+        def verify(*args, **kwargs):
+            with ThreadPoolExecutor(1) as pool:
+                def can_lock():
+                    if service.changed.acquire(timeout=1):
+                        service.changed.release()
+                        return True
+                self.assertTrue(pool.submit(can_lock).result())
+            return original(*args, **kwargs)
+        with mock.patch.object(runtime, "reconcile_run", side_effect=verify) as reconcile:
+            done = service.wait(rid)
+            self.assertEqual(done["run_status"], "completed")
+            self.assertEqual(service.wait(rid), done)
+            reconcile.assert_called_once()
+        self.assertFalse(scratch.exists())
+        self.assertEqual(len(self.calls("turn/start")), 1)
+        for name in ("run.json", "summary.json", "checkpoint.json"):
+            row = read_json(runtime.run_dir_for(self.ws, rid) / name)
+            self.assertEqual((row["cleanup_status"], row["residual_count"], row["revision"]),
+                             ("cleaned", 0, done["revision"]))
+
+    def test_unknown_keeps_temp_then_control_reconciles_without_replay(self):
+        service, rid, scratch = self.lost_fixture()
+        with mock.patch.object(runtime, "reconcile_run", side_effect=runtime.WorkflowError("unavailable")):
+            self.assertEqual(service.wait(rid)["run_status"], "unknown")
+        self.assertTrue(scratch.exists())
+        args = dict(run_id=rid, action="reconcile")
+        with self.assertRaises(ValueError):
+            service.dispatch("control", dict(args, text="do more"))
+        self.mode(thread_cwd=str(self.tmp), not_loaded=True)
+        with self.assertRaises(runtime.WorkflowError):
+            service.dispatch("control", args)
+        self.assertTrue(scratch.exists())
+        self.mode(not_loaded=True)
+        result = service.dispatch("control", args)
+        self.assertEqual((result["status"], result["turn_pending"]), ("completed", False))
+        self.assertFalse(scratch.exists())
+        self.assertEqual(len(self.calls("turn/start")), 1)
+
+    def test_kill_recovers_only_matching_owner_marker(self):
+        service, rid, scratch = self.lost_fixture(killed=True)
+        self.assertEqual(service.wait(rid)["run_status"], "interrupted")
+        self.assertFalse(scratch.exists())
+        service, rid, scratch = self.lost_fixture(killed=True)
+        marker = scratch / ".owner.json"
+        runtime.atomic_json(marker, dict(read_json(marker), run_id="RUN-foreign"))
+        self.assertEqual(service.wait(rid)["run_status"], "interrupted")
+        self.assertTrue(marker.is_file())
 
 
 if __name__ == "__main__":

@@ -3,7 +3,7 @@ name: agy-codex
 description: 在 Antigravity 中通过 MCP 或 CLI 调用 Codex 实施和验证工程改动、续跑或交接原生线程、查看运行进度、传入截图或独立只读复审。用户点名 /agy-codex 时使用。
 ---
 
-# AGY Codex 1.0.0
+# AGY Codex 1.1.0
 
 宿主负责理解意图、判断授权和验收。普通问答、讨论直接回应。需要查证时优先只读，明确授权改动后再安排 Codex 写入。
 
@@ -17,13 +17,17 @@ description: 在 Antigravity 中通过 MCP 或 CLI 调用 Codex 实施和验证�
 6. 原生盲审用 `blind_review: true`，附 review_of 或冻结的 review_diff，隔离实现者自评。核对[复审证据](references/review.md)、真实文件增量和检查有效性。
 7. 交付前用两句话反证。第一句说明什么可观察的结果能推翻当前结论。第二句说明实际检查、结果和剩余缺口。
 
+常规重型施工优先 `effort="high", subagent_effort="medium", max_subagents=3`。复杂架构或最难根因再按需升至 `persistent`。预算优先级为 `显式 timeout > effort > profile`。无硬性时限时省略 timeout，避免覆盖 deep-build 或 persistent 的默认预算。
+
+异步 Host Action 回执落盘后优先经 `turn/steer` 即时注入活跃主 Turn。回执仅提供证据，不扩大授权。
+
 ## CLI 兜底
 
-MCP 不可用时，从本文件所在目录取 $SKILL_DIR，将 $PYTHON 指向安装时使用的 Python 3.10+。已提交的任务先对账，避免重复执行。
+MCP 不可用时，从本文件所在目录取 $SKILL_DIR，将 $PYTHON 指向安装时使用的 Python 3.10+。DIR 取原托管任务的 data_dir。已提交的任务先对账，避免重复执行。
 
 ```powershell
 $CLI = Join-Path $SKILL_DIR 'scripts/user_cli.py'
 & $PYTHON $CLI run --profile audit --prompt "只读定位导入失败" --json
-& $PYTHON $CLI status --run RUN_ID --json
+& $PYTHON $CLI status --run RUN_ID --data-dir DIR --json
 & $PYTHON $CLI inbox steer "以这张图为准" --image updated.png --run RUN_ID --json
 ```
