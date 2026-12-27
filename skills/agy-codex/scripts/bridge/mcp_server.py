@@ -129,9 +129,9 @@ ENTRYPOINT = {"ui": {"resourceUri": PANEL_URI},
                   {"type": "aux_pane", "title": "AGY Codex", "hideFloatingComposer": True},
                   {"type": "global", "title": "AGY Codex"}]}}
 TOOLS = [
-    _tool("codex_submit", "Start a background Run, or open the panel with no arguments. "
+    _tool("codex_submit", "Start a background Run. "
           "Choose at most one continuation source. "
-          "For blind review supply review_of or frozen review_diff text.", SUBMIT, meta=ENTRYPOINT),
+          "For blind review supply review_of or frozen review_diff text.", SUBMIT),
     _tool("codex_inspect", "List Runs and inspect the selected Run, including pending Host Actions.",
           RUN, meta=ENTRYPOINT),
     _tool("codex_control", "Steer, queue, interrupt, kill or compact a Run.", {**RUN, **CONTROL},

@@ -69,13 +69,13 @@ class McpProtocolTests(OfflineCase):
         for tool in items:
             self.assertEqual(tool["inputSchema"]["type"], "object")
             self.assertFalse(tool["inputSchema"]["additionalProperties"])
-        for name in ("codex_submit", "codex_inspect"):
-            meta = tools[name]["_meta"]
-            self.assertEqual(meta["ui"]["resourceUri"], URI)
-            self.assertEqual(meta["com.google.antigravity/ui"]["entrypoints"], [
-                {"type": "aux_pane", "title": "AGY Codex", "hideFloatingComposer": True},
-                {"type": "global", "title": "AGY Codex"}])
-            self.assertEqual(tools[name]["inputSchema"]["required"], [])
+        meta = tools["codex_inspect"]["_meta"]
+        self.assertEqual(meta["ui"]["resourceUri"], URI)
+        self.assertEqual(meta["com.google.antigravity/ui"]["entrypoints"], [
+            {"type": "aux_pane", "title": "AGY Codex", "hideFloatingComposer": True},
+            {"type": "global", "title": "AGY Codex"}])
+        self.assertEqual(tools["codex_inspect"]["inputSchema"]["required"], [])
+        self.assertNotIn("_meta", tools["codex_submit"])
         for name in ("panel_snapshot", "panel_action"):
             self.assertEqual(tools[name]["_meta"]["ui"]["visibility"], ["app"])
         fields = tools["codex_submit"]["inputSchema"]["properties"]

@@ -47,13 +47,19 @@ def probe(plugin):
         if names != {"codex_submit", "codex_inspect", "codex_control", "codex_respond", "codex_consult"}:
             raise RuntimeError("Unexpected standard tool set")
         uri = "ui://agy-codex/panel.html"
+        entrypoints = []
         for tool in plain["tools"]:
-            if tool["name"] in ("codex_submit", "codex_inspect"):
-                meta = tool["_meta"]
-                if meta["ui"]["resourceUri"] != uri or meta["com.google.antigravity/ui"]["entrypoints"] != [
+            meta = tool.get("_meta") or {}
+            if tool["name"] == "codex_inspect":
+                if meta.get("ui", {}).get("resourceUri") != uri or meta.get("com.google.antigravity/ui", {}).get("entrypoints") != [
                         {"type": "aux_pane", "title": "AGY Codex", "hideFloatingComposer": True},
                         {"type": "global", "title": "AGY Codex"}]:
-                    raise RuntimeError(f"Invalid entrypoints on {tool['name']}")
+                    raise RuntimeError("Invalid entrypoints on codex_inspect")
+                entrypoints.append(tool["name"])
+            elif meta.get("com.google.antigravity/ui", {}).get("entrypoints"):
+                raise RuntimeError(f"Duplicate entrypoints declared on {tool['name']}")
+        if entrypoints != ["codex_inspect"]:
+            raise RuntimeError("Expected single entrypoint tool codex_inspect")
         _, extended, page = exchange(plugin, data, [("tools/list", {}), ("resources/read", {"uri": uri})], ui=True)
         if {t["name"] for t in extended["tools"]} != names | {"panel_snapshot", "panel_action"}:
             raise RuntimeError("Unexpected app tool set")
